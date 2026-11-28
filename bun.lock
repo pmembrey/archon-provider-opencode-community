@@ -20,7 +20,7 @@
   "packages": {
     "@ai-sdk/provider": ["@ai-sdk/provider@3.0.8", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-oGMAgGoQdBXbZqNG0Ze56CHjDZ1IDYOwGYxYjO5KLSlz5HiNQ9udIXsPZ61VWaHGZ5XW/jyjmr6t2xz2jGVwbQ=="],
 
-    "@archon/provider-contract": ["@archon/provider-contract@vendor/archon-provider-contract-0.17.1.tgz", { "dependencies": { "zod": "^4.4.3" }, "peerDependencies": { "typescript": "^5.0.0" } }, "sha512-V6Ebl5zhmdTY3Pt/4OHvYwK/4JICGC4vMwV/x5MGqFFTxmQgbbUMWYjzeCGKdPpgWAQG6j9CN8+DykfA7Z2lOA=="],
+    "@archon/provider-contract": ["@archon/provider-contract@vendor/archon-provider-contract-0.17.1.tgz", { "dependencies": { "zod": "^4.4.3" }, "peerDependencies": { "typescript": "^5.0.0" } }, "sha512-tZBoyzKXDJg7YIYUyRQKgrtOXKxzTbSV1KwPuEmDySBaCj8uw8JOxdn4l3sLZvCXc35/epVxAqRor4kJ7Kt7Fw=="],
 
     "@aws-crypto/crc32": ["@aws-crypto/crc32@5.2.0", "", { "dependencies": { "@aws-crypto/util": "^5.2.0", "@aws-sdk/types": "^3.222.0", "tslib": "^2.6.2" } }, "sha512-nLbCWqQNgUiwwtFsen1AdzAtvuLRsQS8rYgMuxCrdKf9kOssamGLuPwyTY9wyYblNr9+1XM8v6zoDTPPSIeANg=="],
 
