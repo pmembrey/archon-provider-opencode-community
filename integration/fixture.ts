@@ -1,0 +1,234 @@
+import { spawn } from "node:child_process";
+import { constants } from "node:fs";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { Readable, Writable } from "node:stream";
+import { connectProvider } from "@archon/provider-contract/plugin";
+import manifest from "../archon-plugin.json";
+
+export interface CompletionRequest {
+	model: string;
+	messages: {
+		role: string;
+		content: unknown;
+		tool_calls?: unknown;
+		tool_call_id?: string;
+	}[];
+	tools?: {
+		type: string;
+		function: {
+			name: string;
+			parameters: Record<string, unknown>;
+			strict?: boolean;
+		};
+	}[];
+	tool_choice?: unknown;
+}
+export interface Fixture {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	connect(): Promise<{
+		client: Awaited<ReturnType<typeof connectProvider>>;
+		close: () => Promise<void>;
+	}>;
+}
+
+function completion(req: CompletionRequest, delta: object, finish: string) {
+	const id = `chatcmpl-${crypto.randomUUID()}`;
+	const encode = (payload: object, reason: string | null) =>
+		"data: " +
+		JSON.stringify({
+			id,
+			object: "chat.completion.chunk",
+			created: 1700000000,
+			model: req.model,
+			choices: [{ index: 0, delta: payload, finish_reason: reason }],
+			...(reason
+				? {
+						usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
+					}
+				: {}),
+		}) +
+		"\n\n";
+	return new Response(
+		encode({ role: "assistant" }, null) +
+			encode(delta, null) +
+			encode({}, finish) +
+			"data: [DONE]\n\n",
+		{
+			headers: { "content-type": "text/event-stream" },
+		},
+	);
+}
+export function answer(req: CompletionRequest, text: string) {
+	return completion(req, { content: text }, "stop");
+}
+export function callTool(
+	req: CompletionRequest,
+	name: string,
+	input: Record<string, unknown>,
+	id = "call-fixture",
+) {
+	return completion(
+		req,
+		{
+			tool_calls: [
+				{
+					index: 0,
+					id,
+					type: "function",
+					function: { name, arguments: JSON.stringify(input) },
+				},
+			],
+		},
+		"tool_calls",
+	);
+}
+
+export async function withFixture(
+	handler: (
+		req: CompletionRequest,
+		signal: AbortSignal,
+	) => Response | Promise<Response>,
+	body: (fixture: Fixture) => Promise<void>,
+	extraConfig: Record<string, unknown> = {},
+) {
+	const cli = process.env.OPENCODE_V2_BIN || Bun.which("opencode");
+	if (!cli)
+		throw new Error(
+			"Set OPENCODE_V2_BIN to an installed OpenCode V2 executable",
+		);
+	if (!["opencode", "opencode.exe"].includes(basename(cli)))
+		throw new Error("OPENCODE_V2_BIN must name an opencode executable");
+	await access(cli, constants.X_OK);
+	const cliPath = dirname(resolve(cli)) + delimiter + (process.env.PATH ?? "");
+	const root = await mkdtemp(join(tmpdir(), "archon-opencode-integration-"));
+	const cwd = join(root, "checkout");
+	const config = join(root, "config", "opencode");
+	const failures: unknown[] = [];
+	const server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		idleTimeout: 0,
+		async fetch(req) {
+			if (new URL(req.url).pathname !== "/v1/chat/completions")
+				return new Response(null, { status: 404 });
+			try {
+				return await handler(await req.json(), req.signal);
+			} catch (cause) {
+				failures.push(cause);
+				return Response.json(
+					{ error: { message: "Fixture assertion failed" } },
+					{ status: 400 },
+				);
+			}
+		},
+	});
+	const closers = new Set<() => Promise<void>>();
+	// The child receives only fixture paths and credentials. Its provider policies
+	// prohibit every backend except the local HTTP server.
+	const env: NodeJS.ProcessEnv = {
+		HOME: root,
+		USERPROFILE: root,
+		PATH: cliPath,
+		LANG: "en_US.UTF-8",
+		TERM: "dumb",
+		...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+		XDG_CONFIG_HOME: join(root, "config"),
+		XDG_DATA_HOME: join(root, "data"),
+		XDG_STATE_HOME: join(root, "state"),
+		XDG_CACHE_HOME: join(root, "cache"),
+		OPENCODE_DISABLE_MODELS_FETCH: "1",
+		OPENCODE_DISABLE_FILEWATCHER: "1",
+		HTTP_PROXY: "http://127.0.0.1:1",
+		HTTPS_PROXY: "http://127.0.0.1:1",
+		NO_PROXY: "127.0.0.1,localhost",
+		FIXTURE_MODEL_KEY: "fixture-only",
+	};
+	const os = process.platform === "win32" ? "windows" : process.platform;
+	const asset =
+		manifest.executable +
+		"-" +
+		os +
+		"-" +
+		process.arch +
+		(process.platform === "win32" ? ".exe" : "");
+	const binary = join(import.meta.dirname, "..", "dist", asset);
+	async function connect() {
+		const child = spawn(binary, [], {
+			cwd,
+			env,
+			stdio: ["pipe", "pipe", "inherit"],
+		});
+		const exited = new Promise<void>((resolve, reject) => {
+			child.once("error", reject);
+			child.once("close", (code, signal) =>
+				code === 0
+					? resolve()
+					: reject(new Error(`Provider exited (${signal ?? code})`)),
+			);
+		});
+		void exited.catch(() => {});
+		let client: Awaited<ReturnType<typeof connectProvider>> | undefined;
+		async function close() {
+			if (!closers.delete(close)) return;
+			const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+			try {
+				await client?.close();
+			} finally {
+				child.stdin.end();
+				try {
+					await exited;
+				} finally {
+					clearTimeout(force);
+				}
+			}
+		}
+		closers.add(close);
+		client = await connectProvider({
+			readable: Readable.toWeb(child.stdout),
+			writable: Writable.toWeb(child.stdin),
+		});
+		return { client, close };
+	}
+	try {
+		await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
+		await writeFile(
+			join(config, "opencode.json"),
+			JSON.stringify({
+				update: "disable",
+				share: "disabled",
+				snapshots: false,
+				experimental: { full_codemode: false },
+				providers: {
+					fixture: {
+						name: "Fixture",
+						env: ["FIXTURE_MODEL_KEY"],
+						package: "@opencode/ai/providers/openai-compatible",
+						settings: { baseURL: `${server.url.origin}/v1` },
+						models: {
+							"org/model": { name: "Fixture model" },
+							alternate: { name: "Alternate" },
+						},
+					},
+				},
+				policies: [
+					{ action: "provider.use", resource: "*", effect: "deny" },
+					{ action: "provider.use", resource: "fixture", effect: "allow" },
+				],
+				...extraConfig,
+			}),
+		);
+		await body({ cwd, env, connect });
+		if (failures.length)
+			throw new AggregateError(failures, "Model endpoint fixture failed");
+	} finally {
+		try {
+			await Promise.all(Array.from(closers, (close) => close()));
+		} finally {
+			await server.stop(true);
+			await rm(root, { recursive: true, force: true });
+		}
+	}
+}

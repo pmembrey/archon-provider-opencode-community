@@ -1,0 +1,224 @@
+import { expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+	checkCredentialStatuses,
+	runProviderConformance,
+} from "@archon/provider-contract/conformance";
+import { STRUCTURED_TOOL } from "../src/constants";
+import { answer, callTool, withFixture } from "./fixture";
+
+test("the compiled binary conforms to protocol 4 and lists configured models", async () => {
+	await withFixture(
+		(req) => {
+			const task = JSON.stringify(
+				req.messages.filter((m) => m.role === "user"),
+			);
+			const status = task.includes("auth-fixture")
+				? 401
+				: task.includes("throttle-fixture")
+					? 429
+					: 0;
+			if (status)
+				return Response.json(
+					{
+						error: {
+							type: "fixture",
+							message:
+								status === 401 ? "fixture-auth-denied" : "fixture-rate-limited",
+						},
+					},
+					{ status },
+				);
+			return answer(req, "fixture success");
+		},
+		async (f) => {
+			const { client } = await f.connect();
+			const { signal } = new AbortController();
+			expect(client.descriptor.protocol).toBe(4);
+			expect((await client.diagnose({ signal })).checks[0].status).toBe("ok");
+			expect(
+				(await client.listModels({ signal })).models.map((m) => m.id),
+			).toContain("fixture/org/model");
+			expect(
+				await checkCredentialStatuses([
+					{
+						name: "native auth",
+						secret: "fixture-only",
+						expected: "not_checked",
+						check: () =>
+							client.checkCredential({
+								env: { TEST_KEY: "fixture-only" },
+								signal,
+							}),
+					},
+				]),
+			).toEqual([]);
+			const turn = (prompt: string) =>
+				client.sendQuery(prompt, f.cwd, undefined, {
+					model: "fixture/org/model",
+				});
+			expect(
+				await runProviderConformance({
+					capabilities: client.getCapabilities(),
+					turns: [{ name: "completed", run: () => turn("ordinary") }],
+					failureCases: [
+						{
+							name: "auth",
+							expected: "auth",
+							evidence: "fixture-auth-denied",
+							run: () => turn("auth-fixture"),
+						},
+						{
+							name: "throttle",
+							expected: "rate_limited",
+							evidence: "fixture-rate-limited",
+							run: () => turn("throttle-fixture"),
+						},
+					],
+				}),
+			).toEqual([]);
+		},
+	);
+}, 90000);
+
+test("an ordinary tool can run before the schema-bearing final tool", async () => {
+	const token = crypto.randomUUID();
+	const seal = crypto.randomUUID();
+	const schema = {
+		type: "object",
+		properties: {
+			value: { type: "string" },
+			seal: { type: "string", enum: [seal] },
+		},
+		required: ["value", "seal"],
+		additionalProperties: false,
+	};
+	let requests = 0;
+	await withFixture(
+		(req) => {
+			requests++;
+			const tools = req.tools ?? [];
+			if (requests <= 2) {
+				const result = tools.find((t) => t.function.name === STRUCTURED_TOOL);
+				expect(result?.function.parameters).toMatchObject(schema);
+				expect(result?.function.strict).toBe(true);
+				expect(req.tool_choice).toBe("required");
+				expect(tools.some((t) => t.function.name === "read")).toBe(true);
+			}
+			if (requests === 1) return callTool(req, "read", { path: "value.txt" });
+			if (requests === 2) {
+				expect(
+					JSON.stringify(req.messages.filter((m) => m.role === "tool")),
+				).toContain(token);
+				return callTool(req, STRUCTURED_TOOL, { value: token, seal });
+			}
+			expect(requests).toBe(3);
+			expect(tools).toHaveLength(0);
+			return answer(req, "done");
+		},
+		async (f) => {
+			await writeFile(join(f.cwd, "value.txt"), token);
+			const { client } = await f.connect();
+			const chunks = await Array.fromAsync(
+				client.sendQuery(
+					"Read value.txt and submit the value.",
+					f.cwd,
+					undefined,
+					{
+						model: "fixture/org/model",
+						outputFormat: { type: "json_schema", schema },
+					},
+				),
+			);
+			expect(
+				chunks
+					.filter((c) => c.type === "tool_call_update")
+					.map((c) => c.status),
+			).toEqual(["completed", "completed"]);
+			expect(chunks.at(-2)).toMatchObject({
+				type: "result",
+				structuredOutput: { value: token, seal },
+				stopReason: "end_turn",
+			});
+			expect(chunks.at(-1)).toEqual({ type: "settled" });
+		},
+	);
+}, 30000);
+
+test("a backend ignoring tool choice cannot turn well-formed prose JSON into structured output", async () => {
+	await withFixture(
+		(req) => answer(req, '{"value":"unsubmitted"}'),
+		async (f) => {
+			const { client } = await f.connect();
+			const chunks = await Array.fromAsync(
+				client.sendQuery("Return the result", f.cwd, undefined, {
+					model: "fixture/org/model",
+					outputFormat: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: { value: { type: "string" } },
+							required: ["value"],
+						},
+					},
+				}),
+			);
+			expect(chunks.at(-2)).toMatchObject({
+				type: "result",
+				isError: true,
+				failure: { class: "schema_unmet" },
+			});
+		},
+	);
+}, 30000);
+
+test("upstream tool conformance observes successful, failed and interrupted reads", async () => {
+	await withFixture(
+		(req) => {
+			const count = req.messages.filter((m) => m.role === "tool").length;
+			const file = ["exists.txt", "absent.txt", "blocked.txt"][count];
+			if (!file)
+				throw new Error("OpenCode continued past an unanswered permission");
+			return callTool(req, "read", { path: file }, `call-${count}`);
+		},
+		async (f) => {
+			await writeFile(join(f.cwd, "exists.txt"), "fixture");
+			await writeFile(join(f.cwd, "blocked.txt"), "unread");
+			const { client } = await f.connect();
+			const chunks = await Array.fromAsync(
+				client.sendQuery("Read the files.", f.cwd, undefined, {
+					model: "fixture/org/model",
+				}),
+			);
+			expect(
+				chunks
+					.filter((c) => c.type === "tool_call_update")
+					.map((c) => c.status),
+			).toEqual(["completed", "failed", "cancelled"]);
+			expect(chunks.at(-2)).toMatchObject({
+				type: "result",
+				failure: { class: "misconfigured" },
+			});
+			const observed = {
+				name: "native read lifecycle",
+				run: async function* () {
+					yield* chunks;
+				},
+			};
+			expect(
+				await runProviderConformance({
+					capabilities: client.getCapabilities(),
+					turns: [],
+					failureCases: [],
+					toolTurn: observed,
+				}),
+			).toEqual([]);
+		},
+		{
+			permissions: [
+				{ action: "read", resource: "*blocked.txt", effect: "ask" },
+			],
+		},
+	);
+}, 30000);
