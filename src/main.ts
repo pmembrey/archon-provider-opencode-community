@@ -5,6 +5,7 @@ import { serveProvider } from "@archon/provider-contract/plugin";
 import pkg from "../package.json";
 import { prepareConfig } from "./config";
 import { descriptor } from "./descriptor";
+import { listChatModels } from "./model";
 import { createProvider } from "./provider";
 import { runSession, withService } from "./runtime";
 
@@ -63,15 +64,7 @@ const listModels: NonNullable<IAgentProvider["listModels"]> = async ({
 	try {
 		return await withService(cwd, scope.env, signal, async (client) => {
 			await scope.verifyScope(client, cwd, signal);
-			const { data } = await client.model.list(
-				{ location: { directory: cwd }, types: ["chat"] },
-				{ signal },
-			);
-			return {
-				models: data
-					.map((m) => ({ id: `${m.providerID}/${m.id}`, label: m.name }))
-					.sort((a, b) => a.id.localeCompare(b.id)),
-			};
+			return listChatModels(client, cwd, signal);
 		});
 	} finally {
 		await scope.cleanup();

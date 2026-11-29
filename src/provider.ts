@@ -7,28 +7,21 @@ import {
 	type SendQueryOptions,
 } from "@archon/provider-contract";
 import type { ProviderLogSink } from "@archon/provider-contract/plugin";
+import type { ModelRef } from "@opencode/client";
 import { descriptor } from "./descriptor";
 import { aggregateUsage, failureFromError } from "./events";
+import { parseModelRef } from "./model";
 
 export interface SessionArgs {
 	prompt: string;
 	cwd: string;
-	model: string;
+	model: ModelRef;
 	options: SendQueryOptions;
 	agent?: { key: string; config: AgentDefinition };
 	resumeSessionId?: string;
 }
 export type SessionRunner = (args: SessionArgs) => AsyncGenerator<MessageChunk>;
 
-function modelRef(value: unknown): string {
-	if (typeof value === "string") {
-		const slash = value.indexOf("/");
-		const provider = value.slice(0, slash).trim();
-		const model = value.slice(slash + 1).trim();
-		if (slash > 0 && provider && model) return `${provider}/${model}`;
-	}
-	throw Error("OpenCode requires a model in backend/model format.");
-}
 function failed(cause: unknown, previous?: ResultChunk): ResultChunk {
 	const result: ResultChunk = {
 		...previous,
@@ -71,7 +64,8 @@ async function* runAgents(
 		}
 	};
 	const pending = new Map(states.map((_, i) => [i, next(i)]));
-	const open = new Set<string>();
+	type ToolUpdate = Extract<MessageChunk, { type: "tool_call_update" }>;
+	const open = new Map<string, ToolUpdate>();
 	let failure: ResultChunk | undefined;
 	try {
 		while (pending.size && !failure) {
@@ -102,7 +96,12 @@ async function* runAgents(
 				case "tool_call":
 				case "tool_call_update": {
 					const id = `${state.key}:${chunk.toolCallId}`;
-					if (chunk.type === "tool_call") open.add(id);
+					if (chunk.type === "tool_call")
+						open.set(id, {
+							type: "tool_call_update",
+							toolCallId: id,
+							status: "cancelled",
+						});
 					else open.delete(id);
 					yield { ...chunk, toolCallId: id };
 					break;
@@ -115,16 +114,24 @@ async function* runAgents(
 	} finally {
 		cancel.abort();
 		if (failure && !parent?.aborted) {
-			// A sibling interrupted after a paid step can still report that usage while unwinding.
+			// A sibling may already have completed a tool or a paid step when another
+			// agent fails. Its pending next() owns the first chunk of the drain.
 			await Promise.allSettled(
-				states.map(async (state, i) => {
+				Array.from(pending, async ([i, waiting]) => {
+					const state = states[i];
 					if (state.result) return;
-					const first = await pending.get(i);
-					if (first && !first.item.done && first.item.value.type === "result")
-						state.result = first.item.value;
-					if (!state.result) {
-						for await (const chunk of state.stream)
-							if (chunk.type === "result") state.result = chunk;
+					let { item } = await waiting;
+					while (!item.done) {
+						const chunk = item.value;
+						if (chunk.type === "result") {
+							state.result = chunk;
+							return;
+						}
+						if (chunk.type === "tool_call_update") {
+							const id = `${state.key}:${chunk.toolCallId}`;
+							if (open.has(id)) open.set(id, { ...chunk, toolCallId: id });
+						}
+						item = await state.stream.next();
 					}
 				}),
 			);
@@ -134,8 +141,7 @@ async function* runAgents(
 		);
 	}
 	parent?.throwIfAborted();
-	for (const toolCallId of open)
-		yield { type: "tool_call_update", toolCallId, status: "cancelled" };
+	yield* open.values();
 	const usage = aggregateUsage(states.map((state) => state.result ?? {}));
 	const result: ResultChunk = {
 		type: "result",
@@ -191,13 +197,16 @@ export function createProvider(
 					throw Error(
 						"OpenCode workflow nodes do not support named MCP servers, skills or plugins.",
 					);
-				const model = modelRef(options.model ?? options.assistantConfig?.model);
+				const model = parseModelRef(
+					options.model ?? options.assistantConfig?.model,
+				);
 				const base = { prompt, cwd, model, options };
 				const agents = Object.entries(node?.agents ?? {}).map(([key, raw]) => {
 					const config = agentDefinitionSchema.parse(raw);
 					return {
 						...base,
-						model: modelRef(config.model ?? model),
+						model:
+							config.model === undefined ? model : parseModelRef(config.model),
 						agent: { key, config },
 					};
 				});

@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import raw from "../archon-plugin.json";
 import pkg from "../package.json";
+import { checksumForAsset } from "./release.ts";
 
 const repo = resolve(import.meta.dirname, "..");
 const checkout = process.argv[2];
@@ -17,7 +18,7 @@ const [
 	{ withPluginMutationLock },
 	{ parsePluginRef },
 	{ scanReceipts },
-	{ pluginManifestSchema, pluginReleaseAsset },
+	{ providerManifestSchema, pluginReleaseAsset },
 	{ getPluginsPath },
 ] = await Promise.all([
 	load("packages/cli/src/commands/plugin-binary.ts"),
@@ -27,7 +28,9 @@ const [
 	load("packages/plugin-manifest/src/index.ts"),
 	load("packages/paths/src/env-loader.ts"),
 ]);
-const manifest = pluginManifestSchema.parse(raw);
+const manifest = providerManifestSchema.parse(raw);
+if (typeof pkg.repository !== "string" || !pkg.repository.startsWith("github:"))
+	throw new Error("package.json repository must use github:owner/repo");
 const ref = parsePluginRef(pkg.repository.slice("github:".length));
 const commit = execFileSync("git", ["rev-parse", "HEAD"], {
 	cwd: repo,
@@ -61,14 +64,10 @@ await withPluginMutationLock(dir, async () => {
 				join(repo, "dist", "checksums.txt"),
 				"utf8",
 			);
-			const match = checksums
-				.split("\n")
-				.map((line) => line.split("  "))
-				.find(([, file]) => file === asset);
-			if (!match) throw new Error(`Missing checksum for ${asset}`);
+			const sha256 = checksumForAsset(checksums, asset);
 			return {
 				bytes: await readFile(join(repo, "dist", asset)),
-				sha256: match[0],
+				sha256,
 				label: asset,
 				digestSource: "local build checksums.txt",
 			};

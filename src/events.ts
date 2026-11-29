@@ -85,8 +85,6 @@ const failureClasses = new Map<string, ProviderFailure["class"]>([
 	["provider.no-route", "misconfigured"],
 	["provider.invalid-request", "misconfigured"],
 	["provider.unsupported-operation", "misconfigured"],
-	["provider.timeout", "transient"],
-	["provider.transport", "transient"],
 ]);
 
 function classifyError(error: object): ProviderFailure["class"] {
@@ -125,6 +123,12 @@ function classifyError(error: object): ProviderFailure["class"] {
 				return "overloaded";
 		}
 	}
+	// A native transport failure can carry a more specific HTTP decision.
+	if (
+		"type" in error &&
+		(error.type === "provider.timeout" || error.type === "provider.transport")
+	)
+		return "transient";
 	if (error instanceof ClientError && error.reason === "Transport")
 		return "transient";
 	return "unknown";
@@ -249,6 +253,8 @@ export class ObservedTurn {
 		if (
 			this.done ||
 			!("data" in event) ||
+			event.data === null ||
+			typeof event.data !== "object" ||
 			!("sessionID" in event.data) ||
 			event.data.sessionID !== this.sessionId
 		)

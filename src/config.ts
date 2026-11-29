@@ -12,8 +12,40 @@ import { STRUCTURED_TOOL } from "./constants";
 import type { TurnSettings } from "./opencode-plugin";
 import pluginSource from "./opencode-plugin.ts" with { type: "text" };
 
+const scopedCapabilities = ["skill", "mcp", "plugin"] as const;
+const scopedActions = scopedCapabilities.map((kind) => `${kind}.use`);
+const substitution = /\{(?:env|file):[^}]+\}/u;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasSubstitution(value: string) {
+	return value.includes("{env:") || value.includes("{file:");
+}
+
+// Match only fixed text around native substitutions, without reading their values.
+function couldResolveTo(value: string, names: readonly string[]) {
+	const parts = value.split(substitution);
+	if (parts.length < 2) return false;
+	return names.some((name) => {
+		if (!name.startsWith(parts[0]) || !name.endsWith(parts[parts.length - 1]))
+			return false;
+		let offset = 0;
+		for (const part of parts) {
+			const index = name.indexOf(part, offset);
+			if (index < 0) return false;
+			offset = index + part.length;
+		}
+		return true;
+	});
+}
+
+function checkScopeFields(config: Record<string, unknown>, fields: string[]) {
+	if (Object.keys(config).some((key) => couldResolveTo(key, fields)))
+		throw new Error(
+			"Cannot extend OPENCODE_CONFIG_CONTENT: inline policy or config substitutions can shadow a scope field",
+		);
 }
 
 function inheritedOverlay(value: string | undefined): Record<string, unknown> {
@@ -93,23 +125,26 @@ export async function prepareConfig(
 	parentEnv: NodeJS.ProcessEnv = process.env,
 ) {
 	const inherited = inheritedOverlay(parentEnv.OPENCODE_CONFIG_CONTENT);
+	checkScopeFields(inherited, [
+		"policies",
+		"plugins",
+		"agents",
+		"experimental",
+	]);
+	if (isRecord(inherited.experimental))
+		checkScopeFields(inherited.experimental, ["policies"]);
 	const token = randomUUID();
 	const agent = named && `archon-${token}`;
 	const definition = named?.[1];
 	const allowedSkills = new Set(definition?.skills ?? []);
 	for (const skill of allowedSkills) {
-		if (
-			!skill ||
-			/[?*\\]/u.test(skill) ||
-			skill.includes("{env:") ||
-			skill.includes("{file:")
-		)
+		if (!skill || /[?*\\]/u.test(skill) || hasSubstitution(skill))
 			throw new Error("OpenCode agent skills must be exact native skill IDs");
 	}
 	const enabled = definition?.tools?.map(nativeTool) ?? [];
 	const disabled = definition?.disallowedTools?.map(nativeTool) ?? [];
 	for (const tool of disabled) {
-		if (tool.includes("{env:") || tool.includes("{file:"))
+		if (hasSubstitution(tool))
 			throw new Error(
 				"An OpenCode tool permission cannot contain config substitutions",
 			);
@@ -171,7 +206,7 @@ export async function prepareConfig(
 			...(Array.isArray(inherited.policies) ? inherited.policies : []),
 		];
 		const policies = [
-			...["skill.use", "mcp.use", "plugin.use"].map((action) => ({
+			...scopedActions.map((action) => ({
 				action,
 				resource: "*",
 				effect: "deny",
@@ -185,17 +220,46 @@ export async function prepareConfig(
 			...originalPolicies.filter((rule) => {
 				if (
 					!isRecord(rule) ||
-					rule.effect !== "allow" ||
+					typeof rule.action !== "string" ||
+					typeof rule.effect !== "string" ||
 					typeof rule.resource !== "string"
 				)
-					return true;
+					throw new Error(
+						"Cannot extend OPENCODE_CONFIG_CONTENT: expected an inline policy with action, effect and resource",
+					);
+				const { resource: nativeResource } = rule;
+				checkScopeFields(rule, ["action", "effect", "resource"]);
+				if (rule.effect === "deny") return true;
 				// V2 also accepts the V1-style integration.use resource prefixes.
 				const legacy =
 					rule.action === "integration.use"
-						? /^(plugin|skill|mcp):(.*)$/u.exec(rule.resource)
-						: null;
-				const action = legacy ? `${legacy[1]}.use` : rule.action;
-				const resource = legacy ? legacy[2] : rule.resource;
+						? scopedCapabilities.find((kind) =>
+								nativeResource.startsWith(`${kind}:`),
+							)
+						: undefined;
+				const action = legacy ? `${legacy}.use` : rule.action;
+				const resource = legacy
+					? nativeResource.slice(legacy.length + 1)
+					: nativeResource;
+				// Native substitutions run after this overlay is built. An unresolved
+				// selector could turn an apparent unrelated rule into a capability grant.
+				const dynamicAction = couldResolveTo(action, [
+					...scopedActions,
+					"integration.use",
+				]);
+				const dynamicGrant =
+					scopedActions.includes(action) &&
+					couldResolveTo(rule.effect, ["allow"]);
+				const prefix = nativeResource.split(substitution, 1)[0];
+				const dynamicLegacyPrefix =
+					action === "integration.use" &&
+					prefix !== nativeResource &&
+					scopedCapabilities.some((kind) => `${kind}:`.startsWith(prefix));
+				if (dynamicAction || dynamicGrant || dynamicLegacyPrefix)
+					throw new Error(
+						"Cannot extend OPENCODE_CONFIG_CONTENT: inline policy substitutions make the workflow capability scope ambiguous",
+					);
+				if (rule.effect !== "allow") return true;
 				if (action === "plugin.use") return resource === directory;
 				if (action === "mcp.use") return false;
 				if (action === "skill.use") return allowedSkills.has(resource);

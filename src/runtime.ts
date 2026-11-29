@@ -140,18 +140,13 @@ export async function* streamSession(
 	serviceExit?: AbortSignal,
 	releaseOnAbort?: () => Promise<void>,
 ): AsyncGenerator<MessageChunk> {
-	const { cwd, options, resumeSessionId } = args;
+	const { cwd, options, model, resumeSessionId } = args;
 	const stream = new AbortController();
 	const signal = AbortSignal.any([
 		stream.signal,
 		...(options.abortSignal ? [options.abortSignal] : []),
 		...(serviceExit ? [serviceExit] : []),
 	]);
-	const slash = args.model.indexOf("/");
-	const model = {
-		providerID: args.model.slice(0, slash),
-		id: args.model.slice(slash + 1),
-	};
 	let session: SessionInfo | undefined;
 	let observed: ObservedTurn | undefined;
 	let resumed: boolean | undefined;
@@ -198,6 +193,13 @@ export async function* streamSession(
 					{ sessionID: resumeSessionId },
 					{ signal },
 				);
+				if (
+					typeof session?.location?.directory !== "string" ||
+					!session.location.directory
+				)
+					throw new Error(
+						"OpenCode did not return the resumed session's working directory",
+					);
 			} catch (cause) {
 				if (
 					!isSessionNotFoundError(cause) ||
@@ -213,9 +215,11 @@ export async function* streamSession(
 				};
 			}
 			if (session) {
-				if (
-					(await realpath(session.location.directory)) !== (await realpath(cwd))
-				)
+				const [sessionDirectory, requestedDirectory] = await Promise.all([
+					realpath(session.location.directory),
+					realpath(cwd),
+				]);
+				if (sessionDirectory !== requestedDirectory)
 					throw new Error(
 						"OpenCode session belongs to a different working directory",
 					);

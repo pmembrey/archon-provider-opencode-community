@@ -104,6 +104,88 @@ test("the workflow cannot permit a named skill denied by the caller's inline nat
 	}
 });
 
+test("inline capability grants are limited to the workflow's scope while native provider settings and denials survive", async () => {
+	const keep = [
+		{ action: "provider.use", effect: "allow", resource: "{env:BACKEND}" },
+		{ action: "skill.use", effect: "deny", resource: "{file:denied-skill}" },
+	];
+	const drop = [
+		{ action: "mcp.use", effect: "allow", resource: "*" },
+		{ action: "plugin.use", effect: "allow", resource: "*" },
+		{ action: "skill.use", effect: "allow", resource: "*" },
+		{ action: "skill.use", effect: "allow", resource: "ambient" },
+		{ action: "integration.use", effect: "allow", resource: "plugin:*" },
+	];
+	const providers = { native: { settings: { apiKey: "{env:OPERATOR_KEY}" } } };
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({
+			providers,
+			policies: keep,
+			experimental: { policies: drop },
+		}),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.providers).toEqual(providers);
+		for (const rule of keep) expect(overlay.policies).toContainEqual(rule);
+		for (const rule of drop) expect(overlay.policies).not.toContainEqual(rule);
+		expect(overlay.experimental.policies).toEqual([]);
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("ambiguous inline capability policies fail before native substitution", async () => {
+	for (const rule of [
+		{ action: "{env:ACTION}", effect: "allow", resource: "*" },
+		{ action: "plugin.use", effect: "{env:EFFECT}", resource: "*" },
+		{
+			action: "integration.use",
+			effect: "allow",
+			resource: "{file:policy-target}",
+		},
+		{
+			action: "plugin.use",
+			effect: "deny",
+			resource: "*",
+			"{env:RULE_FIELD}": "allow",
+		},
+	]) {
+		const prepare = async () => {
+			const scope = await prepareConfig({}, undefined, {
+				OPENCODE_CONFIG_CONTENT: JSON.stringify({ policies: [rule] }),
+			});
+			await scope.cleanup();
+		};
+		await expect(prepare()).rejects.toThrow(/inline policy.*substitution/i);
+	}
+});
+
+test("inline config cannot shadow a scope field through a substituted property name", async () => {
+	for (const overlay of [
+		{ policies: [], "pol{env:SUFFIX}": [] },
+		{ experimental: { "{file:prefix}icies": [] } },
+	]) {
+		const prepare = async () => {
+			const scope = await prepareConfig({}, undefined, {
+				OPENCODE_CONFIG_CONTENT: JSON.stringify(overlay),
+			});
+			await scope.cleanup();
+		};
+		await expect(prepare()).rejects.toThrow(/substitution.*field/i);
+	}
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({ "pro{env:PART}ders": {} }),
+	});
+	try {
+		expect(JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!)).toHaveProperty(
+			"pro{env:PART}ders",
+		);
+	} finally {
+		await scope.cleanup();
+	}
+});
+
 function catalogClient(dataAt: (path: string) => unknown[]) {
 	async function get(request: RequestInfo | URL) {
 		const path = new URL(

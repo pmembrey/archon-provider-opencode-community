@@ -10,7 +10,7 @@ const session = { id: "new-session", location: { directory: cwd }, time: {} };
 const base = {
 	prompt: "first task",
 	cwd,
-	model: "custom/org/model",
+	model: { providerID: "custom", id: "org/model" },
 	options: {},
 };
 
@@ -202,6 +202,28 @@ test("only the SDK session-not-found discriminator starts a fresh session", asyn
 	);
 	expect(failed.at(-1)).toMatchObject({ type: "result", isError: true });
 	expect(denied.requests).toHaveLength(1);
+});
+
+test("an incomplete native resume response fails without creating a replacement session", async () => {
+	for (const data of [
+		null,
+		{ ...session, location: null },
+		{ ...session, location: {} },
+	]) {
+		const native = endpoint(Response.json({ data }));
+		const chunks = await Array.fromAsync(
+			streamSession(native.client, { ...base, resumeSessionId: "previous" }),
+		);
+		expect(chunks.at(-1)).toMatchObject({
+			type: "result",
+			isError: true,
+			failure: {
+				evidence:
+					"OpenCode did not return the resumed session's working directory",
+			},
+		});
+		expect(native.requests).toHaveLength(1);
+	}
 });
 
 test("resuming switches the model and agent before the prompt", async () => {

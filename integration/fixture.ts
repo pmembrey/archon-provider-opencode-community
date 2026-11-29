@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { connectProvider } from "@archon/provider-contract/plugin";
-import manifest from "../archon-plugin.json";
+import { providerAssetName } from "../scripts/release";
 
 export interface CompletionRequest {
 	model: string;
@@ -104,13 +104,16 @@ export async function withFixture(
 	await access(cli, constants.X_OK);
 	const cliPath = dirname(resolve(cli)) + delimiter + (process.env.PATH ?? "");
 	const root = await mkdtemp(join(tmpdir(), "archon-opencode-integration-"));
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(() => rm(root, { recursive: true, force: true }));
 	const cwd = join(root, "checkout");
 	const config = join(root, "config", "opencode");
 	const failures: unknown[] = [];
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
-		idleTimeout: 0,
+		// Allow the cancellation fixture to hold a request until the client aborts it.
+		idleTimeout: 30,
 		async fetch(req) {
 			if (new URL(req.url).pathname !== "/v1/chat/completions")
 				return new Response(null, { status: 404 });
@@ -125,7 +128,11 @@ export async function withFixture(
 			}
 		},
 	});
+	cleanup.defer(() => server.stop(true));
 	const closers = new Set<() => Promise<void>>();
+	cleanup.defer(async () => {
+		await Promise.all(Array.from(closers, (close) => close()));
+	});
 	// The child receives only fixture paths and credentials. Its provider policies
 	// prohibit every backend except the local HTTP server.
 	const env: NodeJS.ProcessEnv = {
@@ -146,15 +153,7 @@ export async function withFixture(
 		NO_PROXY: "127.0.0.1,localhost",
 		FIXTURE_MODEL_KEY: "fixture-only",
 	};
-	const os = process.platform === "win32" ? "windows" : process.platform;
-	const asset =
-		manifest.executable +
-		"-" +
-		os +
-		"-" +
-		process.arch +
-		(process.platform === "win32" ? ".exe" : "");
-	const binary = join(import.meta.dirname, "..", "dist", asset);
+	const binary = join(import.meta.dirname, "..", "dist", providerAssetName());
 	async function connect() {
 		const child = spawn(binary, [], {
 			cwd,
@@ -192,43 +191,34 @@ export async function withFixture(
 		});
 		return { client, close };
 	}
-	try {
-		await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
-		await writeFile(
-			join(config, "opencode.json"),
-			JSON.stringify({
-				update: "disable",
-				share: "disabled",
-				snapshots: false,
-				experimental: { full_codemode: false },
-				providers: {
-					fixture: {
-						name: "Fixture",
-						env: ["FIXTURE_MODEL_KEY"],
-						package: "@opencode/ai/providers/openai-compatible",
-						settings: { baseURL: `${server.url.origin}/v1` },
-						models: {
-							"org/model": { name: "Fixture model" },
-							alternate: { name: "Alternate" },
-						},
+	await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
+	await writeFile(
+		join(config, "opencode.json"),
+		JSON.stringify({
+			update: "disable",
+			share: "disabled",
+			snapshots: false,
+			experimental: { full_codemode: false },
+			providers: {
+				fixture: {
+					name: "Fixture",
+					env: ["FIXTURE_MODEL_KEY"],
+					package: "@opencode/ai/providers/openai-compatible",
+					settings: { baseURL: `${server.url.origin}/v1` },
+					models: {
+						"org/model": { name: "Fixture model" },
+						alternate: { name: "Alternate" },
 					},
 				},
-				policies: [
-					{ action: "provider.use", resource: "*", effect: "deny" },
-					{ action: "provider.use", resource: "fixture", effect: "allow" },
-				],
-				...extraConfig,
-			}),
-		);
-		await body({ cwd, env, connect });
-		if (failures.length)
-			throw new AggregateError(failures, "Model endpoint fixture failed");
-	} finally {
-		try {
-			await Promise.all(Array.from(closers, (close) => close()));
-		} finally {
-			await server.stop(true);
-			await rm(root, { recursive: true, force: true });
-		}
-	}
+			},
+			policies: [
+				{ action: "provider.use", resource: "*", effect: "deny" },
+				{ action: "provider.use", resource: "fixture", effect: "allow" },
+			],
+			...extraConfig,
+		}),
+	);
+	await body({ cwd, env, connect });
+	if (failures.length)
+		throw new AggregateError(failures, "Model endpoint fixture failed");
 }

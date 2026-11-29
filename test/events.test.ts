@@ -417,3 +417,32 @@ test("native RPC error tags distinguish missing models, rejected credentials and
 		evidence: "looks like HTTP 429",
 	});
 });
+
+test("events with no attributable data leave the current turn untouched", () => {
+	const turn = begin();
+	for (const data of [null, 0, "invalid"]) {
+		const malformed = { ...end(), data } as unknown as V2Event;
+		expect(turn.accept(malformed)).toEqual([]);
+	}
+	expect(turn.accept(end())[0]).toMatchObject({
+		type: "result",
+		sessionId: sessionID,
+	});
+});
+
+test("HTTP throttling refines transport failures while provider quota remains distinct", () => {
+	expect(
+		failureFromError({
+			type: "provider.transport",
+			status: 429,
+			message: "Throttle",
+		}).class,
+	).toBe("rate_limited");
+	expect(
+		failureFromError({ type: "provider.transport", message: "Network" }).class,
+	).toBe("transient");
+	expect(
+		failureFromError({ type: "provider.quota", status: 429, message: "Quota" })
+			.class,
+	).toBe("quota_exhausted");
+});

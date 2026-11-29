@@ -12,8 +12,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import type { MessageChunk, SendQueryOptions } from "@archon/provider-contract";
 import { connectProvider } from "@archon/provider-contract/plugin";
-import manifest from "../archon-plugin.json";
-import type { BaselineQuery } from "./baseline-fixture";
+import { providerAssetName } from "../scripts/release";
+import { type BaselineQuery, PARITY_TURN_TIMEOUT_MS } from "./baseline-fixture";
 import { answer, type CompletionRequest, callTool } from "./fixture";
 
 const baseline = process.env.ARCHON_BASELINE_ROOT;
@@ -135,16 +135,9 @@ async function runQuery(
 			throw new Error(`Bundled V1 fixture exited ${code} ${stderr}`);
 		return JSON.parse(await readFile(result, "utf8"));
 	}
-	const suffix = process.platform === "win32" ? ".exe" : "";
-	const os = process.platform === "win32" ? "windows" : process.platform;
 	const binary =
 		process.env.OPENCODE_PLUGIN_BIN ??
-		join(
-			import.meta.dirname,
-			"..",
-			"dist",
-			`${manifest.executable}-${os}-${process.arch}${suffix}`,
-		);
+		join(import.meta.dirname, "..", "dist", providerAssetName());
 	const child = Bun.spawn([resolve(binary)], {
 		env,
 		cwd: query.cwd,
@@ -169,7 +162,7 @@ async function runQuery(
 		return await Array.fromAsync(
 			wire.sendQuery(query.prompt, query.cwd, query.resume, {
 				...query.options,
-				abortSignal: AbortSignal.timeout(35_000),
+				abortSignal: AbortSignal.timeout(PARITY_TURN_TIMEOUT_MS),
 			}),
 		);
 	} finally {

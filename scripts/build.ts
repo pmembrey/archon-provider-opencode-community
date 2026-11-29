@@ -1,9 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import manifest from "../archon-plugin.json";
+import { providerAssetName } from "./release";
 
-const os = process.platform === "win32" ? "windows" : process.platform;
-const name = `${manifest.executable}-${os}-${process.arch}${os === "windows" ? ".exe" : ""}`;
+const name = providerAssetName();
 const dir = join(import.meta.dirname, "../dist");
 await mkdir(dir, { recursive: true });
 const path = join(dir, name);

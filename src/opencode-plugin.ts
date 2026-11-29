@@ -212,14 +212,21 @@ export default {
 					submitted
 				)
 					return;
-				const original = event.request;
-				const body = constrain(await original.clone().json());
-				const headers = new Headers(original.headers);
-				headers.delete("content-length");
-				event.request = new Request(original, {
-					headers,
-					body: JSON.stringify(body),
-				});
+				try {
+					const original = event.request;
+					const body = constrain(await original.clone().json());
+					const headers = new Headers(original.headers);
+					headers.delete("content-length");
+					event.request = new Request(original, {
+						headers,
+						body: JSON.stringify(body),
+					});
+				} catch {
+					transport = "unsupported";
+					throw new Error(
+						"OpenCode needs a supported structured-output transport with a readable JSON HTTP request containing the result tool",
+					);
+				}
 			});
 			await ctx.session.hook("experimental.ws.send", (event) => {
 				if (
@@ -228,7 +235,14 @@ export default {
 					submitted
 				)
 					return;
-				event.frame = JSON.stringify(constrain(JSON.parse(event.frame)));
+				try {
+					event.frame = JSON.stringify(constrain(JSON.parse(event.frame)));
+				} catch {
+					transport = "unsupported";
+					throw new Error(
+						"OpenCode needs a supported structured-output transport with a JSON WebSocket frame containing the result tool",
+					);
+				}
 			});
 		}
 	},

@@ -4,20 +4,21 @@ import {
 } from "@archon/provider-contract/plugin";
 import manifest from "../archon-plugin.json";
 import pkg from "../package.json";
+import { modelRefPattern } from "./model";
 
 const configSchema = {
 	type: "object",
 	properties: {
 		model: {
 			type: "string",
-			pattern: "^\\s*[^/\\s][^/]*/\\s*\\S.*$",
+			pattern: modelRefPattern.source,
 			"x-archon-normalize": "slash-separated",
 		},
 	},
 	additionalProperties: false,
 };
 export const descriptor = {
-	id: manifest.executable.slice("archon-provider-".length),
+	id: manifest.name,
 	displayName: "OpenCode (community)",
 	version: pkg.version,
 	protocol: PROVIDER_PLUGIN_PROTOCOL,

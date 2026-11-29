@@ -4,6 +4,7 @@ import type {
 	MessageChunk,
 	SendQueryOptions,
 } from "@archon/provider-contract";
+import type { ModelRef } from "@opencode/client";
 import manifest from "../archon-plugin.json";
 import { descriptor } from "../src/descriptor";
 import { createProvider, type SessionRunner } from "../src/provider";
@@ -23,23 +24,31 @@ const collect = async (
 	);
 
 test("manifest and wire descriptor agree on the provider ID and protocol", () => {
+	expect(descriptor.id).toBe(manifest.name);
 	expect(manifest.executable).toBe(`archon-provider-${descriptor.id}`);
 	expect(descriptor.protocol).toBe(4);
 	expect(descriptor.capabilities.toolRestrictions).toBe(false);
 });
 
 test("assistant model and named agent overrides retain native slash-containing IDs", async () => {
-	const seen: string[] = [];
+	const seen: ModelRef[] = [];
 	const runner: SessionRunner = async function* (args) {
 		seen.push(args.model);
 		yield { type: "result", sessionId: "s" };
 	};
-	await collect(runner, { assistantConfig: { model: "self/owner/model" } });
+	const padded = " self / owner/model\r\n";
+	expect(
+		new RegExp(descriptor.configSchema.properties.model.pattern).test(padded),
+	).toBe(true);
+	await collect(runner, { assistantConfig: { model: padded } });
 	await collect(runner, {
 		model: "base/default",
 		nodeConfig: { agents: { reader: agent("self/owner/override") } },
 	});
-	expect(seen).toEqual(["self/owner/model", "self/owner/override"]);
+	expect(seen).toEqual([
+		{ providerID: "self", id: "owner/model" },
+		{ providerID: "self", id: "owner/override" },
+	]);
 });
 
 test("invalid model and unsupported capabilities fail before dispatch", async () => {
@@ -49,6 +58,9 @@ test("invalid model and unsupported capabilities fail before dispatch", async ()
 		yield { type: "result" };
 	};
 	for (const options of [
+		{},
+		{ model: "/model" },
+		{ model: "provider/ " },
 		{ model: "missing-backend" },
 		{ model: "foo/bar", nodeConfig: { skills: ["ambient"] } },
 		{
@@ -260,4 +272,56 @@ test("an interrupted sibling's last measured step contributes to the failed node
 	expect(result?.cost).toBeCloseTo(0.3);
 	expect(result?.tokens).toEqual({ input: 7, output: 3 });
 	expect(result?.failure?.class).toBe("auth");
+});
+
+test("multi-agent failure retains a tool outcome already in flight and closes unreported outcomes", async () => {
+	const announced = Promise.withResolvers<void>();
+	const runner: SessionRunner = async function* ({ agent, options }) {
+		if (agent!.key === "truncated") {
+			yield { type: "tool_call", name: "read", toolCallId: "never-confirmed" };
+			await announced.promise;
+			return;
+		}
+		const signal = options.abortSignal!;
+		const stopping = new Promise<void>((resolve) =>
+			signal.addEventListener("abort", () => resolve(), { once: true }),
+		);
+		yield { type: "tool_call", name: "read", toolCallId: "confirmed" };
+		announced.resolve();
+		await stopping;
+		yield {
+			type: "tool_call_update",
+			toolCallId: "confirmed",
+			status: "completed",
+			output: "observed result",
+		};
+		yield { type: "result", cost: 0.2 };
+	};
+	const chunks = await collect(runner, {
+		model: "local/model",
+		nodeConfig: {
+			nodeId: "n",
+			agents: { truncated: agent(), sibling: agent() },
+		},
+	});
+	const updates = chunks.filter((c) => c.type === "tool_call_update");
+	expect(updates).toHaveLength(2);
+	expect(updates).toContainEqual({
+		type: "tool_call_update",
+		toolCallId: "sibling:confirmed",
+		status: "completed",
+		output: "observed result",
+	});
+	expect(updates).toContainEqual({
+		type: "tool_call_update",
+		toolCallId: "truncated:never-confirmed",
+		status: "cancelled",
+	});
+	expect(chunks.at(-2)).toMatchObject({
+		type: "result",
+		isError: true,
+		cost: 0.2,
+		failure: { evidence: "Unexpected end of OpenCode session" },
+	});
+	expect(chunks.at(-1)).toEqual({ type: "settled" });
 });

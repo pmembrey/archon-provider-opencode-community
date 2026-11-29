@@ -116,12 +116,17 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 					request: Request;
 			  }) => Promise<void>)
 			| undefined;
+		let ws:
+			| ((event: { sessionID: string; kind: string; frame: string }) => void)
+			| undefined;
 		const context = {
 			options: { settings: file },
 			session: {
 				hook: (kind: string, handler: typeof prompt) => {
 					if (kind === "prompt") prompt = handler;
 					if (kind === "http.request") http = handler as unknown as typeof http;
+					if (kind === "experimental.ws.send")
+						ws = handler as unknown as typeof ws;
 				},
 			},
 			tool: {
@@ -144,6 +149,31 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 		await expect(run!({ count: 1 }, { sessionID: "s" })).rejects.toThrow(
 			/transport/,
 		);
+		const primary = { sessionID: "s", kind: "primary" };
+		const valid = JSON.stringify({ tools: [{ name, input_schema: schema }] });
+		const consumed = new Request("http://fixture.invalid", {
+			method: "POST",
+			body: valid,
+		});
+		await consumed.text();
+		for (const request of [
+			new Request("http://fixture.invalid", {
+				method: "POST",
+				body: "private-request-data",
+			}),
+			consumed,
+		]) {
+			ws!({ ...primary, frame: valid });
+			await expect(http!({ ...primary, request })).rejects.toThrow(
+				/^OpenCode .*structured-output transport.*HTTP request/,
+			);
+			await expect(run!({}, { sessionID: "s" })).rejects.toThrow(/transport/);
+		}
+		ws!({ ...primary, frame: valid });
+		expect(() => ws!({ ...primary, frame: "private-frame-data" })).toThrow(
+			/^OpenCode .*structured-output transport.*WebSocket frame/,
+		);
+		await expect(run!({}, { sessionID: "s" })).rejects.toThrow(/transport/);
 		await http!({
 			sessionID: "s",
 			kind: "primary",
@@ -178,4 +208,9 @@ test("forcing a terminal tool does not widen an operator's narrower tool choice"
 			functionCallingConfig: { mode: "ANY", allowedFunctionNames: ["read"] },
 		},
 	});
+	const disabled = {
+		...google,
+		toolConfig: { functionCallingConfig: { mode: "NONE" } },
+	};
+	expect(requireResultTool(disabled, name)).toBe(disabled);
 });

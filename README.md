@@ -34,13 +34,17 @@ nodes:
     prompt: Read the current changes and summarize their effect.
 ```
 
-For an existing workflow, change its provider selection from `opencode` to `opencode-community`. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process. Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key.
+For an existing workflow, change its provider selection from `opencode` to `opencode-community`. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process.
+
+Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key. If an agent fails, the node cancels its siblings and reports the usage measured across the group. Tool calls keep any terminal status OpenCode reported. Calls still open at cancellation are marked cancelled.
 
 Structured turns expose the requested schema on a final-result tool. The model can use ordinary tools first. The plugin requires tool selection on supported wire formats and validates the completed submission before returning it to Archon. Structured workflows require a backend that supports the corresponding tool-calling protocol. The integration suite exercises an OpenAI-compatible endpoint. Tests also cover request translation for Responses, Messages and Gemini. A live run on the local Bonsai model shown above read a synthetic file and submitted its exact UUID.
 
 ## Capability scoping
 
 The plugin filters external plugins, skills and MCP servers per turn, verifies the effective inventory before sending the prompt, and leaves operator-authored files intact. An agent can request specific native skills. Top-level workflow fields for MCP, skills and plugins are unsupported. Archon reports top-level tool restrictions as unsupported. Per-agent tool settings preserve the underlying native permission decision, including an operator's denial. An unattended native permission prompt fails the turn and closes its pending tool call.
+
+In `OPENCODE_CONFIG_CONTENT`, use literal policy selectors for workflow capabilities. The plugin rejects an inline rule if a native environment or file substitution could turn it into an undeclared grant. Native substitutions for provider credentials and model settings still work.
 
 A higher-priority native policy can explicitly allow an ambient plugin despite the turn's deny rule. OpenCode can initialize that plugin before it exposes its inventory. The adapter then rejects the turn before model inference. Use a native policy that permits the workflow scope on hosts where plugin initialization itself must be prevented.
 
