@@ -4,7 +4,14 @@ Run Archon workflows with OpenCode V2 and the models configured in your OpenCode
 
 ## Install from this checkout
 
-Put OpenCode V2 on the Archon host's `PATH`. The plugin targets Archon 0.17.1, protocol 4, and uses the OpenCode 2.3.2 client. The executable has been exercised with the 2.3.2 and 2.4.1 CLIs on macOS arm64 and Linux x86_64. Live workflow runs include a local model on macOS and Kimi 3.1 Pro through an OpenCode Go subscription on Linux x86_64.
+Put OpenCode V2 on the Archon host's `PATH`. The plugin targets Archon 0.17.1, protocol 4, and uses the OpenCode 2.3.2 client.
+
+Where it has been tested:
+
+| Host | OpenCode CLIs | Model and route | Evidence |
+| --- | --- | --- | --- |
+| macOS arm64 | 2.3.2, 2.4.1 | mtplx/mtplx-bonsai-2-27b-optimized-speed (self-hosted inference box) | Provider-port development and workflow runs, 2026-11-29, including a structured turn that read a synthetic file and returned its exact UUID |
+| Linux x86_64 | V2 (exact CLI version not recorded) | Kimi 3.1 Pro via an OpenCode Go subscription | Live workflow run and green lint/test on 2026-11-30, except tests that require an Archon checkout or the V1.19.6 binary |
 
 From the plugin checkout, run the following with Bun. Supply a local Archon source checkout with its CLI dependencies installed.
 
