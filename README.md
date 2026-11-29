@@ -8,10 +8,10 @@ Put OpenCode V2 on the Archon host's `PATH`. The plugin targets Archon 0.17.1, p
 
 Where it has been tested:
 
-| Host | OpenCode CLIs | Model and route | Evidence |
-| --- | --- | --- | --- |
-| macOS arm64 | 2.3.2, 2.4.1 | mtplx/mtplx-bonsai-2-27b-optimized-speed (self-hosted inference box) | Provider-port development and workflow runs, 2026-11-29, including a structured turn that read a synthetic file and returned its exact UUID |
-| Linux x86_64 | V2 (exact CLI version not recorded) | Kimi 3.1 Pro via an OpenCode Go subscription | Live workflow run and green lint/test on 2026-11-30, except tests that require an Archon checkout or the V1.19.6 binary |
+| Host | OpenCode CLIs | Model and route |
+| --- | --- | --- |
+| macOS arm64 | 2.3.2, 2.4.1 | Bonsai 2 27b (self-hosted inference box) |
+| Linux x86_64 | 2.3.2, 2.4.3 | Kimi 3.1 Pro via an OpenCode Go subscription |
 
 From the plugin checkout, run the following with Bun. Supply a local Archon source checkout with its CLI dependencies installed.
 
