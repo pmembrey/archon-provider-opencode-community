@@ -2,9 +2,12 @@
 
 Run Archon workflows with OpenCode V2 and the models configured in your OpenCode installation. The Archon provider ID is `opencode-community`. Use the same `backend/model` reference you use in OpenCode, including model IDs that contain additional slashes.
 
-## Install from this checkout
+## Requirements
 
-Put OpenCode V2 on the Archon host's `PATH`. The plugin targets Archon 0.17.1, protocol 4, and uses the OpenCode 2.3.2 client.
+- Archon 0.17.1 or newer (protocol 4).
+- Bun (developed and verified with 1.3.14; `install:local` compiles the provider binary for your host and Archon's installer verifies its checksum and descriptor before writing the install receipt).
+- An OpenCode V2 executable on the Archon host's `PATH`. The plugin is built against the `@opencode/client` 2.3.2 package. No model API keys are configured here; credentials and provider settings come from your OpenCode installation.
+- For the V1-differential and installed-workflow integration tests only: a checkout of the private Archon monorepo (its CLI dependencies installed) and an OpenCode V1.19.6 executable.
 
 Where it has been tested:
 
@@ -13,21 +16,23 @@ Where it has been tested:
 | macOS arm64 | 2.3.2, 2.4.1 | Bonsai 2 27b (self-hosted inference box) |
 | Linux x86_64 | 2.3.2, 2.4.3 | Kimi 3.1 Pro via an OpenCode Go subscription |
 
-From the plugin checkout, run the following with Bun. Supply a local Archon source checkout with its CLI dependencies installed.
+## Install from this checkout
 
 ```sh
 bun install --frozen-lockfile
 bun run install:local /path/to/Archon
 ```
 
-The installer builds a binary for the current host and calls Archon's installer to verify its checksum and descriptor and write its receipt. It uses the active Archon home. Set `ARCHON_HOME` to try a separate installation. Running the command again updates that installation. Restart a running Archon server to load the receipt. A new CLI process picks it up immediately.
+`install:local` builds a binary for the current host and installs it into the active Archon home through Archon's own installer. Set `ARCHON_HOME` to install into a separate Archon home. Running the command again updates that installation. A new CLI process picks up the change immediately; a running Archon server must be restarted to load it.
+
+Check and remove:
 
 ```sh
 archon plugin list
 archon plugin remove pmembrey/archon-provider-opencode-community
 ```
 
-For a tagged distribution, `bun run build` produces the host's platform-named executable and `checksums.txt` in `dist/`. Archon 0.17.1 downloads GitHub release assets anonymously. The local installer works with a private checkout.
+For a tagged distribution, `bun run build` produces the host's platform-named executable and `checksums.txt` in `dist/`. Archon downloads GitHub release assets anonymously, so no download token is needed; the local installer works with a private checkout that was never published.
 
 ## Use in a workflow
 
@@ -41,19 +46,29 @@ nodes:
     prompt: Read the current changes and summarize their effect.
 ```
 
-For an existing workflow, change its provider selection from `opencode` to `opencode-community`. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process.
+The `model` line above is one author's local inference box. Replace `backend/model` with a reference your own OpenCode resolves.
 
-Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key. If an agent fails, the node cancels its siblings and reports the usage measured across the group. Tool calls keep any terminal status OpenCode reported. Calls still open at cancellation are marked cancelled.
+To switch an existing workflow, change its `provider` from `opencode` to `opencode-community`. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process.
 
-Structured turns expose the requested schema on a final-result tool. The model can use ordinary tools first. The plugin requires tool selection on supported wire formats and validates the completed submission before returning it to Archon. Structured workflows require a backend that supports the corresponding tool-calling protocol. The integration suite exercises an OpenAI-compatible endpoint. Tests also cover request translation for Responses, Messages and Gemini. A live run on the local Bonsai model shown above read a synthetic file and submitted its exact UUID.
+Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key. If an agent fails, the node cancels its siblings and reports the usage measured across the group. Tool calls keep any terminal status OpenCode reported; calls still open at cancellation are marked cancelled.
+
+Structured turns expose the requested schema on a final-result tool, and the model can use ordinary tools first. The plugin requires tool selection on supported wire formats and validates the completed submission before returning it to Archon. A structured workflow needs a backend that supports tool calling: the integration suite exercises an OpenAI-compatible endpoint, and request translation is covered for the Responses, Messages and Gemini wire formats.
 
 ## Capability scoping
 
-The plugin filters external plugins, skills and MCP servers per turn, verifies the effective inventory before sending the prompt, and leaves operator-authored files intact. An agent can request specific native skills. Top-level workflow fields for MCP, skills and plugins are unsupported. Archon reports top-level tool restrictions as unsupported. Per-agent tool settings preserve the underlying native permission decision, including an operator's denial. An unattended native permission prompt fails the turn and closes its pending tool call.
+Per turn, the plugin filters external plugins, skills and MCP servers, verifies the effective inventory before sending the prompt, and leaves operator-authored files intact. An agent can request specific native skills.
 
-In `OPENCODE_CONFIG_CONTENT`, use literal policy selectors for workflow capabilities. The plugin rejects an inline rule if a native environment or file substitution could turn it into an undeclared grant. Native substitutions for provider credentials and model settings still work.
+Top-level workflow fields for MCP, skills and plugins are unsupported, and Archon reports top-level tool restrictions as unsupported — put those settings on each named agent instead. Per-agent tool settings preserve the underlying native permission decision, including an operator's denial. An unattended native permission prompt fails the turn and closes its pending tool call.
 
-A higher-priority native policy can explicitly allow an ambient plugin despite the turn's deny rule. OpenCode can initialize that plugin before it exposes its inventory. The adapter then rejects the turn before model inference. Use a native policy that permits the workflow scope on hosts where plugin initialization itself must be prevented.
+In `OPENCODE_CONFIG_CONTENT`, use literal policy selectors for workflow capabilities: the plugin rejects an inline rule if a native environment or file substitution could turn it into an undeclared grant. Native substitutions for provider credentials and model settings still work.
+
+A higher-priority native policy can explicitly allow an ambient plugin despite the turn's deny rule, and OpenCode may initialize that plugin before exposing its inventory; the adapter then rejects the turn before model inference. On hosts where plugin initialization itself must be prevented, use a native policy that permits only the workflow scope.
+
+## Troubleshooting
+
+- A turn fails immediately with no model output: check that OpenCode V2 is on the host's `PATH` and that the workflow's `model` names a `backend/model` reference exactly as your OpenCode configuration spells it, including slashes.
+- A turn fails on a tool call that was waiting for a permission decision: unattended native permission prompts fail the turn by design; grant the tool in the agent's or OpenCode's permission configuration beforehand.
+- Archon reports a workflow field as `unsupported`: top-level MCP, skills, plugin and tool-restriction settings have no provider-level equivalent — declare the capability per named agent instead.
 
 ## Verify
 
@@ -64,7 +79,9 @@ bun run test
 OPENCODE_V2_BIN=/path/to/v2/opencode bun run test:integration
 ```
 
-The integration tests start a compiled plugin and real OpenCode processes against an isolated loopback model. To include the V1 differential and installed-workflow tests, supply the Archon 0.17.1 source checkout at commit `fdc50f6b22095cf4234b51474e55661910cfc1e4`, its installed CLI dependencies, and the V1.19.6 executable.
+The integration tests start a compiled plugin and real OpenCode processes against an isolated loopback model, not a live provider endpoint.
+
+To include the V1-differential and installed-workflow tests, supply the private Archon checkout (at the pinned commit `fdc50f6b22095cf4234b51474e55661910cfc1e4`), and an OpenCode V1.19.6 executable (for example from the `sst/opencode` GitHub releases):
 
 ```sh
 ARCHON_BASELINE_ROOT=/path/to/Archon \
@@ -73,6 +90,12 @@ OPENCODE_V2_BIN=/path/to/v2/opencode \
 bun run test:integration
 ```
 
-The differential covers a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections. The bundled adapter echoes the user prompt as assistant text and omits the structured answer stored by V1. The plugin returns the assistant's own text and the validated structured answer. The approved scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
+The differential compares against Archon's bundled V1 adapter across a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections: the bundled adapter echoes the user prompt as assistant text and omits the structured answer stored by V1, while this plugin returns the assistant's own text and the validated structured answer. The approved parity scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
 
-The vendored provider contract comes directly from the pinned Archon tree. Regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
+Pushes to `main` and pull requests run the same scanners as the local `secret-scan` script (gitleaks and trufflehog) in CI via [`.github/workflows/secret-scan.yml`](.github/workflows/secret-scan.yml).
+
+The vendored provider contract comes directly from the pinned Archon tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
+
+## License
+
+MIT — see [LICENSE](LICENSE). The vendored Archon provider contract is also MIT licensed ([vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE)).

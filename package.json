@@ -2,6 +2,7 @@
 	"name": "archon-provider-opencode-community",
 	"version": "0.1.0",
 	"type": "module",
+	"license": "MIT",
 	"private": true,
 	"repository": "github:pmembrey/archon-provider-opencode-community",
 	"scripts": {
