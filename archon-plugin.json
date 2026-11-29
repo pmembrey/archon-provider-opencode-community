@@ -1,0 +1,8 @@
+{
+	"schemaVersion": 1,
+	"kind": "provider",
+	"name": "opencode-community",
+	"description": "Run Archon workflows with OpenCode V2 and your configured models",
+	"executable": "archon-provider-opencode-community",
+	"compatibility": { "archon": ">=0.17.1" }
+}

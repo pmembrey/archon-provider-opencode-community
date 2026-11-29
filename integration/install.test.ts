@@ -1,0 +1,109 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { execFile } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { answer, callTool, withFixture } from "./fixture";
+
+const exec = promisify(execFile);
+const archon = process.env.ARCHON_BASELINE_ROOT;
+test.skipIf(!archon)(
+	"a locally installed provider runs a workflow through Archon's CLI",
+	async () => {
+		const token = crypto.randomUUID();
+		let requests = 0;
+		await withFixture(
+			(req) => {
+				requests++;
+				if (requests === 1)
+					return callTool(req, "read", { path: "fixture.txt" });
+				expect(
+					JSON.stringify(req.messages.filter((m) => m.role === "tool")),
+				).toContain(token);
+				return answer(req, token);
+			},
+			async (f) => {
+				const project = f.cwd;
+				const root = resolve(archon!);
+				const env = {
+					...f.env,
+					ARCHON_HOME: join(f.env.HOME!, "archon"),
+					DATABASE_URL: "",
+					ARCHON_LOG_LEVEL: "error",
+					ARCHON_TELEMETRY_DISABLED: "1",
+				};
+				const command = { cwd: project, env, timeout: 45000 };
+				const git = (...args: string[]) => exec("git", args, command);
+				await git("init", "-q");
+				await git(
+					"-c",
+					"user.email=fixture@example.invalid",
+					"-c",
+					"user.name=Fixture",
+					"commit",
+					"--allow-empty",
+					"-qm",
+					"fixture",
+				);
+				const remote = join(f.env.HOME!, "origin.git");
+				await git("init", "--bare", "-q", remote);
+				await git("remote", "add", "origin", remote);
+				await git("push", "-q", "origin", "HEAD");
+
+				const folder = join(project, ".archon", "workflows", "provider-smoke");
+				await mkdir(folder, { recursive: true });
+				await writeFile(join(project, "fixture.txt"), token);
+				await writeFile(
+					join(folder, "provider-smoke.yaml"),
+					[
+						"name: provider-smoke",
+						"description: Verify the freshly installed OpenCode adapter before using it for workflows.",
+						"provider: opencode-community",
+						"model: fixture/org/model",
+						"nodes:",
+						"  - id: read",
+						"    prompt: |",
+						"      Verify the newly built provider can pass file-backed answers to Archon.",
+						"      This checks the install path before the plugin is used for real work.",
+						"      Read only fixture.txt. Return exactly its value. Archon must record that value as the node output.",
+						"",
+					].join("\n"),
+				);
+				await exec(
+					process.execPath,
+					[join(import.meta.dirname, "../scripts/install-local.mjs"), root],
+					command,
+				);
+				await exec(
+					process.execPath,
+					[
+						join(root, "packages/cli/src/cli.ts"),
+						"workflow",
+						"run",
+						"provider-smoke",
+						"--cwd",
+						project,
+						"--no-worktree",
+					],
+					command,
+				);
+				const db = new Database(join(env.ARCHON_HOME, "archon.db"), {
+					readonly: true,
+				});
+				try {
+					const row = db
+						.query<{ output: string }, []>(
+							"SELECT json_extract(data,'$.node_output') AS output FROM remote_agent_workflow_events WHERE event_type='node_completed' AND step_name='read'",
+						)
+						.get();
+					expect(row?.output).toContain(token);
+					expect(requests).toBe(2);
+				} finally {
+					db.close();
+				}
+			},
+		);
+	},
+	90000,
+);

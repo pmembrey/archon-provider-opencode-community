@@ -1,0 +1,8 @@
+{
+	"overrides": [
+		{
+			"includes": ["test/**", "integration/**"],
+			"linter": { "rules": { "style": { "noNonNullAssertion": "off" } } }
+		}
+	]
+}
