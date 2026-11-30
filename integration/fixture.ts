@@ -110,136 +110,136 @@ export async function withFixture(
 		);
 	});
 	const cliPath = dirname(resolve(cli)) + delimiter + (process.env.PATH ?? "");
-	const root = await mkdtemp(join(tmpdir(), "archon-opencode-integration-"));
 	const cleanup = new AsyncDisposableStack();
-	cleanup.defer(() => rm(root, { recursive: true, force: true }));
-	const cwd = join(root, "checkout");
-	const config = join(root, "config", "opencode");
 	const failures: unknown[] = [];
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		// Allow the cancellation fixture to hold a request until the client aborts it.
-		idleTimeout: 30,
-		async fetch(req) {
-			if (new URL(req.url).pathname !== "/v1/chat/completions")
-				return new Response(null, { status: 404 });
-			try {
-				return await handler(await req.json(), req.signal);
-			} catch (cause) {
-				failures.push(cause);
-				return Response.json(
-					{ error: { message: "Fixture assertion failed" } },
-					{ status: 400 },
-				);
-			}
-		},
-	});
-	cleanup.defer(() => server.stop(true));
-	const closers = new Set<() => Promise<void>>();
-	cleanup.defer(async () => {
-		await Promise.all(
-			Array.from(closers, async (close) => {
-				try {
-					await close();
-				} catch (cause) {
-					// An automatic close must not replace the body's failure. Record it and
-					// aggregate after disposal instead.
-					failures.push(cause);
-				}
-			}),
-		);
-	});
-	// The child receives only fixture paths and credentials. Its provider policies
-	// prohibit every backend except the local HTTP server.
-	const env: NodeJS.ProcessEnv = {
-		HOME: root,
-		USERPROFILE: root,
-		PATH: cliPath,
-		LANG: "en_US.UTF-8",
-		TERM: "dumb",
-		...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-		XDG_CONFIG_HOME: join(root, "config"),
-		XDG_DATA_HOME: join(root, "data"),
-		XDG_STATE_HOME: join(root, "state"),
-		XDG_CACHE_HOME: join(root, "cache"),
-		OPENCODE_DISABLE_MODELS_FETCH: "1",
-		OPENCODE_DISABLE_FILEWATCHER: "1",
-		HTTP_PROXY: "http://127.0.0.1:1",
-		HTTPS_PROXY: "http://127.0.0.1:1",
-		NO_PROXY: "127.0.0.1,localhost",
-		FIXTURE_MODEL_KEY: "fixture-only",
-		...extraEnv,
-	};
-	async function connect() {
-		const child = spawn(binary, [], {
-			cwd,
-			env,
-			stdio: ["pipe", "pipe", "inherit"],
-		});
-		const exited = new Promise<void>((resolve, reject) => {
-			child.once("error", reject);
-			child.once("close", (code, signal) =>
-				code === 0
-					? resolve()
-					: reject(new Error(`Provider exited (${signal ?? code})`)),
-			);
-		});
-		void exited.catch(() => {});
-		let client: Awaited<ReturnType<typeof connectProvider>> | undefined;
-		async function close() {
-			if (!closers.delete(close)) return;
-			const terminate = setTimeout(() => child.kill("SIGTERM"), 2000);
-			const force = setTimeout(() => child.kill("SIGKILL"), 5000);
-			try {
-				await client?.close();
-			} finally {
-				child.stdin.end();
-				try {
-					await exited;
-				} finally {
-					clearTimeout(terminate);
-					clearTimeout(force);
-				}
-			}
-		}
-		closers.add(close);
-		client = await connectProvider({
-			readable: Readable.toWeb(child.stdout),
-			writable: Writable.toWeb(child.stdin),
-		});
-		return { client, close };
-	}
-	await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
-	await writeFile(
-		join(config, "opencode.json"),
-		JSON.stringify({
-			update: "disable",
-			share: "disabled",
-			snapshots: false,
-			experimental: { full_codemode: false },
-			providers: {
-				fixture: {
-					name: "Fixture",
-					env: ["FIXTURE_MODEL_KEY"],
-					package: "@opencode/ai/providers/openai-compatible",
-					settings: { baseURL: `${server.url.origin}/v1` },
-					models: {
-						"org/model": { name: "Fixture model" },
-						alternate: { name: "Alternate" },
-					},
-				},
-			},
-			policies: [
-				{ action: "provider.use", resource: "*", effect: "deny" },
-				{ action: "provider.use", resource: "fixture", effect: "allow" },
-			],
-			...extraConfig,
-		}),
-	);
 	let bodyError: unknown;
 	let bodyFailed = false;
 	try {
+		const root = await mkdtemp(join(tmpdir(), "archon-opencode-integration-"));
+		cleanup.defer(() => rm(root, { recursive: true, force: true }));
+		const cwd = join(root, "checkout");
+		const config = join(root, "config", "opencode");
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			// Allow the cancellation fixture to hold a request until the client aborts it.
+			idleTimeout: 30,
+			async fetch(req) {
+				if (new URL(req.url).pathname !== "/v1/chat/completions")
+					return new Response(null, { status: 404 });
+				try {
+					return await handler(await req.json(), req.signal);
+				} catch (cause) {
+					failures.push(cause);
+					return Response.json(
+						{ error: { message: "Fixture assertion failed" } },
+						{ status: 400 },
+					);
+				}
+			},
+		});
+		cleanup.defer(() => server.stop(true));
+		const closers = new Set<() => Promise<void>>();
+		cleanup.defer(async () => {
+			await Promise.all(
+				Array.from(closers, async (close) => {
+					try {
+						await close();
+					} catch (cause) {
+						// An automatic close must not replace the body's failure. Record it and
+						// aggregate after disposal instead.
+						failures.push(cause);
+					}
+				}),
+			);
+		});
+		// The child receives only fixture paths and credentials. Its provider policies
+		// prohibit every backend except the local HTTP server.
+		const env: NodeJS.ProcessEnv = {
+			HOME: root,
+			USERPROFILE: root,
+			PATH: cliPath,
+			LANG: "en_US.UTF-8",
+			TERM: "dumb",
+			...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+			XDG_CONFIG_HOME: join(root, "config"),
+			XDG_DATA_HOME: join(root, "data"),
+			XDG_STATE_HOME: join(root, "state"),
+			XDG_CACHE_HOME: join(root, "cache"),
+			OPENCODE_DISABLE_MODELS_FETCH: "1",
+			OPENCODE_DISABLE_FILEWATCHER: "1",
+			HTTP_PROXY: "http://127.0.0.1:1",
+			HTTPS_PROXY: "http://127.0.0.1:1",
+			NO_PROXY: "127.0.0.1,localhost",
+			FIXTURE_MODEL_KEY: "fixture-only",
+			...extraEnv,
+		};
+		async function connect() {
+			const child = spawn(binary, [], {
+				cwd,
+				env,
+				stdio: ["pipe", "pipe", "inherit"],
+			});
+			const exited = new Promise<void>((resolve, reject) => {
+				child.once("error", reject);
+				child.once("close", (code, signal) =>
+					code === 0
+						? resolve()
+						: reject(new Error(`Provider exited (${signal ?? code})`)),
+				);
+			});
+			void exited.catch(() => {});
+			let client: Awaited<ReturnType<typeof connectProvider>> | undefined;
+			async function close() {
+				if (!closers.delete(close)) return;
+				const terminate = setTimeout(() => child.kill("SIGTERM"), 2000);
+				const force = setTimeout(() => child.kill("SIGKILL"), 5000);
+				try {
+					await client?.close();
+				} finally {
+					child.stdin.end();
+					try {
+						await exited;
+					} finally {
+						clearTimeout(terminate);
+						clearTimeout(force);
+					}
+				}
+			}
+			closers.add(close);
+			client = await connectProvider({
+				readable: Readable.toWeb(child.stdout),
+				writable: Writable.toWeb(child.stdin),
+			});
+			return { client, close };
+		}
+		await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);
+		await writeFile(
+			join(config, "opencode.json"),
+			JSON.stringify({
+				update: "disable",
+				share: "disabled",
+				snapshots: false,
+				experimental: { full_codemode: false },
+				providers: {
+					fixture: {
+						name: "Fixture",
+						env: ["FIXTURE_MODEL_KEY"],
+						package: "@opencode/ai/providers/openai-compatible",
+						settings: { baseURL: `${server.url.origin}/v1` },
+						models: {
+							"org/model": { name: "Fixture model" },
+							alternate: { name: "Alternate" },
+						},
+					},
+				},
+				policies: [
+					{ action: "provider.use", resource: "*", effect: "deny" },
+					{ action: "provider.use", resource: "fixture", effect: "allow" },
+				],
+				...extraConfig,
+			}),
+		);
 		await body({ cwd, env, connect });
 	} catch (cause) {
 		bodyError = cause;
