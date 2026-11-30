@@ -106,7 +106,16 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 		let prompt:
 			| ((event: {
 					sessionID: string;
+					messageID: string;
 					metadata: Record<string, string>;
+			  }) => void)
+			| undefined;
+		let onContext:
+			| ((event: {
+					sessionID: string;
+					messages: { id: string }[];
+					tools: Record<string, unknown>;
+					system: { type: string; text: string }[];
 			  }) => void)
 			| undefined;
 		let http:
@@ -121,9 +130,16 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 			| undefined;
 		const context = {
 			options: { settings: file },
+			event: {
+				subscribe: () => ({
+					[Symbol.asyncIterator]: async function* () {},
+				}),
+			},
 			session: {
 				hook: (kind: string, handler: typeof prompt) => {
 					if (kind === "prompt") prompt = handler;
+					if (kind === "context")
+						onContext = handler as unknown as typeof onContext;
 					if (kind === "http.request") http = handler as unknown as typeof http;
 					if (kind === "experimental.ws.send")
 						ws = handler as unknown as typeof ws;
@@ -145,7 +161,17 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 		await plugin.setup(
 			context as unknown as Parameters<typeof plugin.setup>[0],
 		);
-		prompt!({ sessionID: "s", metadata: { archonTurn: "once" } });
+		prompt!({
+			sessionID: "s",
+			messageID: "m1",
+			metadata: { archonTurn: "once" },
+		});
+		onContext!({
+			sessionID: "s",
+			messages: [{ id: "m1" }],
+			tools: { [name]: {} },
+			system: [],
+		});
 		await expect(run!({ count: 1 }, { sessionID: "s" })).rejects.toThrow(
 			/transport/,
 		);
@@ -317,10 +343,10 @@ test("structured turn state is isolated per session", async () => {
 		};
 
 		prompt("a", "a1");
-		enterContext("a");
+		enterContext("a", ["a1"]);
 		expect((await send("a")).tool_choice).toBe("required");
 		prompt("b", "b1");
-		enterContext("b");
+		enterContext("b", ["b1"]);
 		expect((await send("b")).tool_choice).toBe("required");
 
 		const retryA: RetryEvent = { sessionID: "a" };
@@ -352,7 +378,7 @@ test("structured turn state is isolated per session", async () => {
 
 		// A queued prompt must not revoke a result that is still in flight.
 		prompt("q", "q1");
-		enterContext("q");
+		enterContext("q", ["q1"]);
 		expect((await send("q")).tool_choice).toBe("required");
 		prompt("q", "q-follow", {});
 		await expect(run!({ count: 5 }, { sessionID: "q" })).resolves.toMatchObject(
@@ -366,7 +392,7 @@ test("structured turn state is isolated per session", async () => {
 		);
 
 		prompt("t", "t1");
-		enterContext("t");
+		enterContext("t", ["t1"]);
 		expect((await send("t")).tool_choice).toBe("required");
 		prompt("t", "t-follow");
 		await expect(run!({ count: 7 }, { sessionID: "t" })).resolves.toMatchObject(
@@ -382,12 +408,48 @@ test("structured turn state is isolated per session", async () => {
 			/inactive/,
 		);
 
+		// Steering can deliver several prompts in one request. The last one wins.
+		prompt("s", "s-untagged", {});
+		prompt("s", "s-tagged");
+		const steeredTagged = enterContext("s", ["s-untagged", "s-tagged"]);
+		expect(steeredTagged.tools).toHaveProperty(name);
+		expect((await send("s")).tool_choice).toBe("required");
+		await expect(
+			run!({ count: 11 }, { sessionID: "s" }),
+		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
+
+		prompt("v", "v-tagged");
+		prompt("v", "v-untagged", {});
+		const steeredUntagged = enterContext("v", ["v-tagged", "v-untagged"]);
+		expect(steeredUntagged.tools).not.toHaveProperty(name);
+		expect(steeredUntagged.tools).toHaveProperty("read");
+		await expect(run!({ count: 12 }, { sessionID: "v" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		// A tagged prompt queued behind an ordinary turn activates only on delivery.
+		prompt("o", "o-follow");
+		const ordinary = enterContext("o");
+		expect(ordinary.tools).not.toHaveProperty(name);
+		expect(ordinary.tools).toHaveProperty("read");
+		prompt("o", "o-cancel");
+		handlers.idle!({ sessionID: "o" });
+		const cancelled = enterContext("o", ["o-cancel"]);
+		expect(cancelled.tools).not.toHaveProperty(name);
+		prompt("o", "o-deliver");
+		const delivered = enterContext("o", ["o-deliver"]);
+		expect(delivered.tools).toHaveProperty(name);
+		expect((await send("o")).tool_choice).toBe("required");
+		await expect(
+			run!({ count: 13 }, { sessionID: "o" }),
+		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
+
 		const unrelated = enterContext("d");
 		expect(unrelated.tools).not.toHaveProperty(name);
 
 		// Terminal events retire the active turn but keep a queued prompt.
 		prompt("f", "f1");
-		enterContext("f");
+		enterContext("f", ["f1"]);
 		expect((await send("f")).tool_choice).toBe("required");
 		prompt("f", "f-follow");
 		emitEvent({ type: "session.execution.failed", data: { sessionID: "f" } });
@@ -400,7 +462,7 @@ test("structured turn state is isolated per session", async () => {
 		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
 
 		prompt("g", "g1");
-		enterContext("g");
+		enterContext("g", ["g1"]);
 		expect((await send("g")).tool_choice).toBe("required");
 		emitEvent({
 			type: "session.execution.interrupted",
