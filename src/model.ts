@@ -34,8 +34,11 @@ export async function listChatModels(
 			(m) =>
 				!m ||
 				typeof m.providerID !== "string" ||
+				m.providerID.trim().length === 0 ||
 				typeof m.id !== "string" ||
-				typeof m.name !== "string",
+				m.id.trim().length === 0 ||
+				typeof m.name !== "string" ||
+				m.name.trim().length === 0,
 		)
 	)
 		throw new Error("OpenCode returned an invalid model catalog");

@@ -222,3 +222,59 @@ test("upstream tool conformance observes successful, failed and interrupted read
 		},
 	);
 }, 30000);
+
+test("an environment-supplied integration.use effect keeps model discovery native", async () => {
+	await withFixture(
+		(req) => answer(req, "fixture success"),
+		async (f) => {
+			const { client } = await f.connect();
+			const { signal } = new AbortController();
+			const models = (await client.listModels({ signal })).models.map(
+				(m) => m.id,
+			);
+			expect(models).toContain("fixture/org/model");
+			expect(models).toContain("fixture/alternate");
+		},
+		{},
+		{
+			FIXTURE_RULE_EFFECT: "allow",
+			OPENCODE_CONFIG_CONTENT: JSON.stringify({
+				policies: [
+					{
+						action: "integration.use",
+						resource: "fixture",
+						effect: "{env:FIXTURE_RULE_EFFECT}",
+					},
+				],
+			}),
+		},
+	);
+}, 90000);
+
+test("an environment-supplied ask permission keeps model discovery native", async () => {
+	await withFixture(
+		(req) => answer(req, "fixture success"),
+		async (f) => {
+			const { client } = await f.connect();
+			const { signal } = new AbortController();
+			const models = (await client.listModels({ signal })).models.map(
+				(m) => m.id,
+			);
+			expect(models).toContain("fixture/org/model");
+			expect(models).toContain("fixture/alternate");
+		},
+		{},
+		{
+			REVIEW_TOOL: "read",
+			OPENCODE_CONFIG_CONTENT: JSON.stringify({
+				permissions: [
+					{
+						action: "{env:REVIEW_TOOL}",
+						effect: "ask",
+						resource: "notes.txt",
+					},
+				],
+			}),
+		},
+	);
+}, 90000);

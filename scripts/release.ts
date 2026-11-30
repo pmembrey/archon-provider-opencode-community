@@ -1,5 +1,19 @@
 import manifest from "../archon-plugin.json";
 
+export function assertSupportedArchon(
+	version: unknown,
+	range: string,
+): asserts version is string {
+	if (typeof version !== "string" || version.trim().length === 0)
+		throw new Error(
+			`Archon package.json has no version; this provider requires ${range}`,
+		);
+	if (!Bun.semver.satisfies(version, range))
+		throw new Error(
+			`Archon ${version} does not satisfy this provider's compatibility range ${range}`,
+		);
+}
+
 export function providerAssetName(
 	platform = process.platform,
 	arch = process.arch,

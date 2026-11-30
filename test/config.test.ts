@@ -186,6 +186,71 @@ test("inline config cannot shadow a scope field through a substituted property n
 	}
 });
 
+// Copied permission lists use the same {action, resource, effect} rule shape
+// as `policies`, and a trailing allow-shaped entry could re-open the same
+// scope denials there, so every copied permission channel merges into the
+// one filtered list that overrides the unfiltered spread of the native
+// document instead of being copied back verbatim.
+test("copied permission channels drop ambient grants while native settings survive", async () => {
+	const providers = { custom: { name: "Custom" } };
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({
+			providers,
+			permissions: [
+				{ action: "read", resource: "**/*.env", effect: "deny" },
+				{ action: "provider.use", resource: "custom", effect: "allow" },
+				{ action: "integration.use", resource: "plugin:*", effect: "allow" },
+			],
+			experimental: {
+				permissions: [
+					{ action: "mcp.use", resource: "*", effect: "allow" },
+					{ action: "skill.use", resource: "ambient", effect: "allow" },
+				],
+			},
+		}),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.permissions).toEqual([
+			{ action: "read", resource: "**/*.env", effect: "deny" },
+			{ action: "provider.use", resource: "custom", effect: "allow" },
+		]);
+		expect(overlay.experimental.permissions).toEqual([]);
+		expect(overlay.experimental.policies).toEqual([]);
+		expect(overlay.providers).toEqual(providers);
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("copied permission rules cannot shadow or slip past the scope filter", async () => {
+	for (const content of [
+		// Rules without a verifiable action, effect and resource are rejected
+		// instead of copied, and so are property names whose substitution
+		// could resolve to a checked scope field like `permissions`.
+		JSON.stringify({ permissions: [{ action: "read" }] }),
+		JSON.stringify({
+			permissions: [{ action: "{env:ACTION}", effect: "allow", resource: "*" }],
+		}),
+		JSON.stringify({
+			"per{env:X}ons": [{ action: "read", resource: "*", effect: "deny" }],
+		}),
+		JSON.stringify({
+			experimental: {
+				"pe{env:X}ons": [{ action: "mcp.use", resource: "*", effect: "allow" }],
+			},
+		}),
+	]) {
+		const prepare = async () => {
+			const scope = await prepareConfig({}, undefined, {
+				OPENCODE_CONFIG_CONTENT: content,
+			});
+			await scope.cleanup();
+		};
+		await expect(prepare()).rejects.toThrow(/OPENCODE_CONFIG_CONTENT/);
+	}
+});
+
 function catalogClient(dataAt: (path: string) => unknown[]) {
 	async function get(request: RequestInfo | URL) {
 		const path = new URL(
@@ -250,5 +315,137 @@ test("cancelling a cold location aborts initialization before the model catalogs
 		expect(paths).toEqual(["/api/plugin"]);
 	} finally {
 		await prepared.cleanup();
+	}
+});
+
+test("unprefixed integration.use rules survive while legacy prefixes stay filtered", async () => {
+	const native = {
+		policies: [
+			{ action: "integration.use", resource: "*", effect: "deny" },
+			{ action: "integration.use", resource: "fixture", effect: "allow" },
+			{ action: "integration.use", resource: "skill:ambient", effect: "allow" },
+		],
+		permissions: [
+			{ action: "integration.use", resource: "fixture", effect: "allow" },
+			{ action: "integration.use", resource: "mcp:ambient", effect: "allow" },
+		],
+	};
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify(native),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		// Native deny-all and the allow for the fixture integration are both
+		// kept verbatim, matching native OpenCode behavior.
+		expect(overlay.policies).toContainEqual({
+			action: "integration.use",
+			resource: "*",
+			effect: "deny",
+		});
+		expect(overlay.policies).toContainEqual({
+			action: "integration.use",
+			resource: "fixture",
+			effect: "allow",
+		});
+		// The legacy skill: form is filtered like skill.use and cannot re-open
+		// the scope denials.
+		expect(overlay.policies).not.toContainEqual({
+			action: "integration.use",
+			resource: "skill:ambient",
+			effect: "allow",
+		});
+		expect(overlay.permissions).toContainEqual({
+			action: "integration.use",
+			resource: "fixture",
+			effect: "allow",
+		});
+		expect(overlay.permissions).not.toContainEqual({
+			action: "integration.use",
+			resource: "mcp:ambient",
+			effect: "allow",
+		});
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("experimental permissions never take effect as top-level tool rules", async () => {
+	const native = {
+		permissions: [{ action: "read", resource: "notes.txt", effect: "deny" }],
+		experimental: {
+			permissions: [
+				{ action: "read", resource: "notes.txt", effect: "deny" },
+				{ action: "provider.use", resource: "fixture", effect: "allow" },
+			],
+		},
+	};
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify(native),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		// Only the native top-level permission channel is copied into the
+		// active tool rules.
+		expect(overlay.permissions).toEqual([
+			{ action: "read", resource: "notes.txt", effect: "deny" },
+		]);
+		// The experimental channel stays inert.
+		expect(overlay.experimental.permissions).toEqual([]);
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("an environment-supplied integration.use effect is preserved verbatim", async () => {
+	const native = {
+		policies: [
+			{
+				action: "integration.use",
+				resource: "fixture",
+				effect: "{env:FIXTURE_RULE_EFFECT}",
+			},
+		],
+	};
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify(native),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.policies).toContainEqual({
+			action: "integration.use",
+			resource: "fixture",
+			effect: "{env:FIXTURE_RULE_EFFECT}",
+		});
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("a literal ask with a substituted action is preserved like a deny", async () => {
+	const native = {
+		permissions: [
+			{ action: "{env:REVIEW_TOOL}", effect: "ask", resource: "notes.txt" },
+		],
+		policies: [
+			{ action: "{env:REVIEW_TOOL}", effect: "ask", resource: "notes.txt" },
+		],
+	};
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify(native),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.permissions).toContainEqual({
+			action: "{env:REVIEW_TOOL}",
+			effect: "ask",
+			resource: "notes.txt",
+		});
+		expect(overlay.policies).toContainEqual({
+			action: "{env:REVIEW_TOOL}",
+			effect: "ask",
+			resource: "notes.txt",
+		});
+	} finally {
+		await scope.cleanup();
 	}
 });

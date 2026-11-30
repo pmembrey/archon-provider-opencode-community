@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { checksumForAsset } from "../scripts/release";
+import { assertSupportedArchon, checksumForAsset } from "../scripts/release";
 
 test("local checksum lookup accepts SHA-256 text and binary entries", () => {
 	const digest = "a".repeat(64);
@@ -16,4 +16,20 @@ test("local checksum lookup accepts SHA-256 text and binary entries", () => {
 	expect(() => checksumForAsset("abcd  provider.exe", "provider.exe")).toThrow(
 		"provider.exe",
 	);
+});
+
+test("the local installer rejects a checkout outside the provider compatibility range", () => {
+	assertSupportedArchon("0.17.1", ">=0.17.1");
+	assertSupportedArchon("0.18.0", ">=0.17.1");
+	assertSupportedArchon("1.0.0", ">=0.17.1");
+	for (const version of ["0.17.0", "0.16.9", "1.0.0-beta.1"]) {
+		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
+			"compatibility range",
+		);
+	}
+	for (const version of ["", "   ", undefined]) {
+		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
+			"no version",
+		);
+	}
 });
