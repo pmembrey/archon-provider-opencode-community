@@ -37,3 +37,15 @@ test("model discovery describes unreadable responses without including their con
 		/^OpenCode could not read the model catalog \(MalformedResponse\)$/,
 	);
 });
+
+test("model discovery rejects whitespace-only provider, id and name", async () => {
+	for (const body of [
+		{ data: [{ providerID: "  ", id: "gpt-4", name: "GPT-4" }] },
+		{ data: [{ providerID: "custom", id: "   ", name: "GPT-4" }] },
+		{ data: [{ providerID: "custom", id: "gpt-4", name: "  " }] },
+	]) {
+		await expect(catalog(Response.json(body))).rejects.toThrow(
+			/^OpenCode returned an invalid model catalog/,
+		);
+	}
+});

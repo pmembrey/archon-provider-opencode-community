@@ -93,6 +93,7 @@ export async function withFixture(
 	) => Response | Promise<Response>,
 	body: (fixture: Fixture) => Promise<void>,
 	extraConfig: Record<string, unknown> = {},
+	extraEnv: Record<string, string> = {},
 ) {
 	const cli = process.env.OPENCODE_V2_BIN || Bun.which("opencode");
 	if (!cli)
@@ -152,6 +153,7 @@ export async function withFixture(
 		HTTPS_PROXY: "http://127.0.0.1:1",
 		NO_PROXY: "127.0.0.1,localhost",
 		FIXTURE_MODEL_KEY: "fixture-only",
+		...extraEnv,
 	};
 	const binary = join(import.meta.dirname, "..", "dist", providerAssetName());
 	async function connect() {

@@ -26,12 +26,14 @@ function hasSubstitution(value: string) {
 
 // One predicate filters every copied rule list (`policies` and `permissions`).
 // A trailing allow-shaped rule that could match a default denial drops out of
-// the copy (the `integration.use` umbrella in any spelling, wildcard or
-// unqualified `mcp.use`, and undeclared `skill.use`), and a rule hiding a
-// scoped grant behind a substitution rejects the whole overlay. Restrictive
-// deny/ask rules and rules that cannot re-open a scoped denial (provider
-// settings such as `provider.use`, per-tool rules such as `read`) stay
-// authoritative as copied.
+// the copy (the legacy `skill:`/`mcp:`/`plugin:` integration umbrella in any
+// spelling, wildcard or unqualified `mcp.use`, and undeclared `skill.use`),
+// and a rule hiding a scoped grant behind a substitution rejects the whole
+// overlay. Unprefixed `integration.use` rules are preserved: OpenCode uses
+// them for integrations and accounts, which the workflow does not deny.
+// Restrictive deny/ask rules and rules that cannot re-open a scoped denial
+// (provider settings such as `provider.use`, per-tool rules such as `read`)
+// stay authoritative as copied.
 function copiedGrants(
 	rules: unknown[],
 	allowedSkills: Set<string>,
@@ -64,10 +66,14 @@ function copiedGrants(
 			...scopedActions,
 			"integration.use",
 		]);
+		// An unresolved effect is only suspicious for rules that can address
+		// a scoped capability. An unprefixed `integration.use` rule addresses
+		// an integration or account under its native spelling; its effect may
+		// stay a native substitution until the overlay is built. Legacy
+		// `skill:`/`mcp:`/`plugin:` prefixes were rewritten above and stay
+		// scoped.
 		const dynamicGrant =
-			(scopedActions.includes(grantAction) ||
-				grantAction === "integration.use") &&
-			couldResolveTo(effect, ["allow"]);
+			scopedActions.includes(grantAction) && couldResolveTo(effect, ["allow"]);
 		const prefix = resource.split(substitution, 1)[0];
 		const dynamicLegacyPrefix =
 			grantAction === "integration.use" &&
@@ -78,10 +84,12 @@ function copiedGrants(
 				"Cannot extend OPENCODE_CONFIG_CONTENT: inline policy substitutions make the workflow capability scope ambiguous",
 			);
 		if (effect !== "allow") return true;
-		// An unscoped integration grant (wildcard, `agent:*` or a raw id)
-		// re-opens the scoped denials it trails, so the umbrella action drops
-		// unless it names a declared grant exactly.
-		if (grantAction === "integration.use") return false;
+		// An unprefixed `integration.use` grant addresses an integration or
+		// account, not the workflow capability scope, and re-opens nothing.
+		// It stays authoritative. Legacy `skill:`/`mcp:`/`plugin:` resource
+		// prefixes were rewritten above and filtered like the direct scoped
+		// rules that trail the default denials.
+		if (grantAction === "integration.use") return true;
 		if (grantAction === "plugin.use") return grantResource === directory;
 		if (grantAction === "mcp.use") return false;
 		if (grantAction === "skill.use") return allowedSkills.has(grantResource);
@@ -273,12 +281,13 @@ export async function prepareConfig(
 			...(Array.isArray(experimental.policies) ? experimental.policies : []),
 			...(Array.isArray(inherited.policies) ? inherited.policies : []),
 		];
-		const originalPermissions: unknown[] = [
-			...(Array.isArray(experimental.permissions)
-				? experimental.permissions
-				: []),
-			...(Array.isArray(inherited.permissions) ? inherited.permissions : []),
-		];
+		// OpenCode 2.3.2 ignores experimental.permissions. Copy only the
+		// native top-level list into the active tool rules; the experimental
+		// channel stays inert inside `experimental` instead of taking effect
+		// as top-level tool rules.
+		const originalPermissions: unknown[] = Array.isArray(inherited.permissions)
+			? inherited.permissions
+			: [];
 		const policies = [
 			...scopedActions.map((action) => ({
 				action,
@@ -311,17 +320,14 @@ export async function prepareConfig(
 				permissions: agentPermissions,
 			};
 		}
-		// Copying either permission channel unfiltered could re-open the
-		// default denials exactly like a trailing copied policy: the explicit
-		// `permissions` key placed after `...inherited` overrides the copied
-		// top-level list, and the rebuilt `experimental` object clears the
-		// copied experimental channels instead of spreading them back.
+		// Copying the top-level permission channel unfiltered could re-open
+		// the default denials exactly like a trailing copied policy: the
+		// explicit `permissions` key placed after `...inherited` overrides the
+		// copied top-level list. The experimental channel is cleared instead
+		// of spreading back, keeping its entries out of the active tool rules.
 		const overlay = {
 			...inherited,
-			...(Array.isArray(inherited.permissions) ||
-			Array.isArray(experimental.permissions)
-				? { permissions }
-				: {}),
+			...(Array.isArray(inherited.permissions) ? { permissions } : {}),
 			...(Array.isArray(experimental.policies) ||
 			Array.isArray(experimental.permissions)
 				? {
