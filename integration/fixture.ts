@@ -103,9 +103,15 @@ export async function withFixture(
 	if (!["opencode", "opencode.exe"].includes(basename(cli)))
 		throw new Error("OPENCODE_V2_BIN must name an opencode executable");
 	await access(cli, constants.X_OK);
+	const binary = join(import.meta.dirname, "..", "dist", providerAssetName());
+	await access(binary, constants.X_OK).catch(() => {
+		throw new Error(
+			`Provider binary missing at ${binary}. Run bun run build before the integration suite.`,
+		);
+	});
 	const cliPath = dirname(resolve(cli)) + delimiter + (process.env.PATH ?? "");
 	const root = await mkdtemp(join(tmpdir(), "archon-opencode-integration-"));
-	await using cleanup = new AsyncDisposableStack();
+	const cleanup = new AsyncDisposableStack();
 	cleanup.defer(() => rm(root, { recursive: true, force: true }));
 	const cwd = join(root, "checkout");
 	const config = join(root, "config", "opencode");
@@ -132,7 +138,17 @@ export async function withFixture(
 	cleanup.defer(() => server.stop(true));
 	const closers = new Set<() => Promise<void>>();
 	cleanup.defer(async () => {
-		await Promise.all(Array.from(closers, (close) => close()));
+		await Promise.all(
+			Array.from(closers, async (close) => {
+				try {
+					await close();
+				} catch (cause) {
+					// An automatic close must not replace the body's failure. Record it and
+					// aggregate after disposal instead.
+					failures.push(cause);
+				}
+			}),
+		);
 	});
 	// The child receives only fixture paths and credentials. Its provider policies
 	// prohibit every backend except the local HTTP server.
@@ -155,7 +171,6 @@ export async function withFixture(
 		FIXTURE_MODEL_KEY: "fixture-only",
 		...extraEnv,
 	};
-	const binary = join(import.meta.dirname, "..", "dist", providerAssetName());
 	async function connect() {
 		const child = spawn(binary, [], {
 			cwd,
@@ -174,6 +189,7 @@ export async function withFixture(
 		let client: Awaited<ReturnType<typeof connectProvider>> | undefined;
 		async function close() {
 			if (!closers.delete(close)) return;
+			const terminate = setTimeout(() => child.kill("SIGTERM"), 2000);
 			const force = setTimeout(() => child.kill("SIGKILL"), 5000);
 			try {
 				await client?.close();
@@ -182,6 +198,7 @@ export async function withFixture(
 				try {
 					await exited;
 				} finally {
+					clearTimeout(terminate);
 					clearTimeout(force);
 				}
 			}
@@ -220,7 +237,23 @@ export async function withFixture(
 			...extraConfig,
 		}),
 	);
-	await body({ cwd, env, connect });
+	let bodyError: unknown;
+	let bodyFailed = false;
+	try {
+		await body({ cwd, env, connect });
+	} catch (cause) {
+		bodyError = cause;
+		bodyFailed = true;
+	} finally {
+		try {
+			await cleanup.disposeAsync();
+		} catch (cause) {
+			failures.push(cause);
+		}
+	}
+	if (bodyFailed && failures.length)
+		throw new AggregateError([bodyError, ...failures], "Fixture failed");
+	if (bodyFailed) throw bodyError;
 	if (failures.length)
 		throw new AggregateError(failures, "Model endpoint fixture failed");
 }
