@@ -23,6 +23,11 @@ type TurnState = {
 	transport: "pending" | "enforced" | "unsupported";
 };
 
+type QueuedPrompt = {
+	messageID: string;
+	tagged: boolean;
+};
+
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -121,8 +126,10 @@ export default {
 		);
 		// The provider normally gives each turn its own service, so this map holds
 		// one entry. A multiplexed service keeps one entry per token-bearing
-		// session, and re-prompting a session replaces its entry.
+		// session. A prompt that is queued behind a running turn is applied only
+		// when its message appears in a request context.
 		const turns = new Map<string, TurnState>();
+		const queued = new Map<string, QueuedPrompt[]>();
 		if (settings.agent) {
 			const { id, description, prompt, enabled, disabled } = settings.agent;
 			// V1 toggles only the named tools. Promote an explicitly enabled V2 tool
@@ -146,12 +153,23 @@ export default {
 			if (turns.has(event.sessionID)) event.decision = { retry: false };
 		});
 		await ctx.session.hook("prompt", (event) => {
-			// A session starts a new turn on every prompt. Removing first also
-			// revokes the result tool when a session is re-prompted without the
-			// current turn token.
-			turns.delete(event.sessionID);
-			if (event.metadata?.archonTurn === settings.token)
+			const tagged = event.metadata?.archonTurn === settings.token;
+			// OpenCode calls this hook when the prompt is queued, not when it is
+			// delivered. Keep a running turn's state until the queued prompt is
+			// actually used to build a request.
+			if (turns.has(event.sessionID)) {
+				let pending = queued.get(event.sessionID);
+				if (!pending) {
+					pending = [];
+					queued.set(event.sessionID, pending);
+				}
+				pending.push({
+					messageID: String(event.messageID),
+					tagged,
+				});
+			} else if (tagged) {
 				turns.set(event.sessionID, { submitted: false, transport: "pending" });
+			}
 		});
 		const schema = settings.schema;
 		if (schema) {
@@ -179,6 +197,24 @@ export default {
 			);
 		}
 		await ctx.session.hook("context", (event) => {
+			const pending = queued.get(event.sessionID);
+			if (pending) {
+				const index = pending.findIndex((entry) =>
+					event.messages.some(
+						(message) => String(message.id) === entry.messageID,
+					),
+				);
+				if (index >= 0) {
+					const [entry] = pending.splice(index, 1);
+					if (pending.length === 0) queued.delete(event.sessionID);
+					if (entry.tagged)
+						turns.set(event.sessionID, {
+							submitted: false,
+							transport: "pending",
+						});
+					else turns.delete(event.sessionID);
+				}
+			}
 			const state = turns.get(event.sessionID);
 			if (!state) {
 				delete event.tools[settings.tool];
@@ -210,6 +246,31 @@ export default {
 				});
 			}
 		});
+		await ctx.session.hook("experimental.idle", (event) => {
+			// The final model step has finished. A later synthetic or operator
+			// request in this session must not inherit the submitted turn.
+			turns.delete(event.sessionID);
+			queued.delete(event.sessionID);
+		});
+		// Interruption and failure do not run the idle hook. Retire the active
+		// turn from the terminal event, but keep queued prompts for delivery.
+		const lifecycle = new AbortController();
+		const events = (async () => {
+			try {
+				for await (const event of ctx.event.subscribe({
+					signal: lifecycle.signal,
+				})) {
+					if (
+						event.type === "session.execution.succeeded" ||
+						event.type === "session.execution.failed" ||
+						event.type === "session.execution.interrupted"
+					)
+						turns.delete(event.data.sessionID);
+				}
+			} catch {
+				// Plugin teardown or a closed event stream.
+			}
+		})();
 		if (schema) {
 			const constrain = (state: TurnState, body: unknown) => {
 				const constrained = requireResultTool(body, settings.tool);
@@ -251,5 +312,9 @@ export default {
 				}
 			});
 		}
+		return () => {
+			lifecycle.abort();
+			return events;
+		};
 	},
 } satisfies Plugin.Plugin;

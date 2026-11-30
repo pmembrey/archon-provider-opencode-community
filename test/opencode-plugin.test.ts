@@ -204,10 +204,12 @@ test("structured turn state is isolated per session", async () => {
 		);
 		type PromptEvent = {
 			sessionID: string;
+			messageID: string;
 			metadata: Record<string, string>;
 		};
 		type ContextEvent = {
 			sessionID: string;
+			messages: { id: string }[];
 			tools: Record<string, unknown>;
 			system: { type: string; text: string }[];
 		};
@@ -227,9 +229,31 @@ test("structured turn state is isolated per session", async () => {
 			context?: (event: ContextEvent) => void;
 			http?: (event: HttpEvent) => Promise<void>;
 			retry?: (event: RetryEvent) => void;
+			idle?: (event: { sessionID: string }) => void;
 		} = {};
+		type LifecycleEvent = { type: string; data: { sessionID: string } };
+		const eventQueue: LifecycleEvent[] = [];
+		const eventWaiters: ((value: IteratorResult<LifecycleEvent>) => void)[] =
+			[];
+		const emitEvent = (event: LifecycleEvent) => {
+			const waiter = eventWaiters.shift();
+			if (waiter) waiter({ done: false, value: event });
+			else eventQueue.push(event);
+		};
+		const eventStream = {
+			[Symbol.asyncIterator]: () => ({
+				next: () =>
+					new Promise<IteratorResult<LifecycleEvent>>((resolve) => {
+						const queuedEvent = eventQueue.shift();
+						if (queuedEvent) resolve({ done: false, value: queuedEvent });
+						else eventWaiters.push(resolve);
+					}),
+				return: async () => ({ done: true, value: undefined }),
+			}),
+		};
 		const context = {
 			options: { settings: file },
+			event: { subscribe: () => eventStream },
 			session: {
 				hook: (kind: string, handler: unknown) => {
 					if (kind === "prompt")
@@ -240,6 +264,8 @@ test("structured turn state is isolated per session", async () => {
 						handlers.http = handler as (event: HttpEvent) => Promise<void>;
 					if (kind === "retry")
 						handlers.retry = handler as (event: RetryEvent) => void;
+					if (kind === "experimental.idle")
+						handlers.idle = handler as (event: { sessionID: string }) => void;
 				},
 			},
 			tool: {
@@ -259,12 +285,14 @@ test("structured turn state is isolated per session", async () => {
 
 		const prompt = (
 			sessionID: string,
+			messageID: string,
 			metadata: Record<string, string> = { archonTurn: "once" },
-		) => handlers.prompt!({ sessionID, metadata });
-		const enterContext = (sessionID: string) => {
+		) => handlers.prompt!({ sessionID, messageID, metadata });
+		const enterContext = (sessionID: string, messageIDs: string[] = []) => {
 			const event: ContextEvent = {
 				sessionID,
-				tools: { [name]: {} },
+				messages: messageIDs.map((id) => ({ id })),
+				tools: { [name]: {}, read: {} },
 				system: [],
 			};
 			handlers.context!(event);
@@ -288,10 +316,10 @@ test("structured turn state is isolated per session", async () => {
 			return JSON.parse(await event.request.text());
 		};
 
-		prompt("a");
+		prompt("a", "a1");
 		enterContext("a");
 		expect((await send("a")).tool_choice).toBe("required");
-		prompt("b");
+		prompt("b", "b1");
 		enterContext("b");
 		expect((await send("b")).tool_choice).toBe("required");
 
@@ -314,19 +342,74 @@ test("structured turn state is isolated per session", async () => {
 		expect(finished.system.map((part) => part.text)).toContain(
 			"The final result has been submitted. Finish the turn now.",
 		);
+		handlers.idle!({ sessionID: "a" });
+		const reopened = enterContext("a");
+		expect(reopened.tools).not.toHaveProperty(name);
+		expect(reopened.tools).toHaveProperty("read");
+		await expect(run!({ count: 4 }, { sessionID: "a" })).rejects.toThrow(
+			/inactive/,
+		);
 
-		prompt("c");
-		enterContext("c");
-		expect((await send("c")).tool_choice).toBe("required");
-		prompt("c", {});
-		const revoked = enterContext("c");
-		expect(revoked.tools).not.toHaveProperty(name);
-		await expect(run!({ count: 4 }, { sessionID: "c" })).rejects.toThrow(
+		// A queued prompt must not revoke a result that is still in flight.
+		prompt("q", "q1");
+		enterContext("q");
+		expect((await send("q")).tool_choice).toBe("required");
+		prompt("q", "q-follow", {});
+		await expect(run!({ count: 5 }, { sessionID: "q" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		const untaggedDelivery = enterContext("q", ["q-follow"]);
+		expect(untaggedDelivery.tools).not.toHaveProperty(name);
+		expect(untaggedDelivery.tools).toHaveProperty("read");
+		await expect(run!({ count: 6 }, { sessionID: "q" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		prompt("t", "t1");
+		enterContext("t");
+		expect((await send("t")).tool_choice).toBe("required");
+		prompt("t", "t-follow");
+		await expect(run!({ count: 7 }, { sessionID: "t" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		const taggedDelivery = enterContext("t", ["t-follow"]);
+		expect(taggedDelivery.tools).toHaveProperty(name);
+		expect((await send("t")).tool_choice).toBe("required");
+		await expect(run!({ count: 8 }, { sessionID: "t" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		await expect(run!({ count: 9 }, { sessionID: "t" })).rejects.toThrow(
 			/inactive/,
 		);
 
 		const unrelated = enterContext("d");
 		expect(unrelated.tools).not.toHaveProperty(name);
+
+		// Terminal events retire the active turn but keep a queued prompt.
+		prompt("f", "f1");
+		enterContext("f");
+		expect((await send("f")).tool_choice).toBe("required");
+		prompt("f", "f-follow");
+		emitEvent({ type: "session.execution.failed", data: { sessionID: "f" } });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const afterFailure = enterContext("f", ["f-follow"]);
+		expect(afterFailure.tools).toHaveProperty(name);
+		expect((await send("f")).tool_choice).toBe("required");
+		await expect(
+			run!({ count: 10 }, { sessionID: "f" }),
+		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
+
+		prompt("g", "g1");
+		enterContext("g");
+		expect((await send("g")).tool_choice).toBe("required");
+		emitEvent({
+			type: "session.execution.interrupted",
+			data: { sessionID: "g" },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const afterInterrupt = enterContext("g");
+		expect(afterInterrupt.tools).not.toHaveProperty(name);
+		expect(afterInterrupt.tools).toHaveProperty("read");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
