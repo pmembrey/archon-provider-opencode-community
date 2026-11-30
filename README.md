@@ -80,7 +80,7 @@ bun run secret-scan
 OPENCODE_V2_BIN=/path/to/v2/opencode bun run test:integration
 ```
 
-The integration tests start a compiled plugin and real OpenCode processes against an isolated loopback model, not a live provider endpoint. `bun run test:integration:ci` runs the turn, conformance and agent-scope subsets with the pinned OpenCode V2 binary used by CI.
+The integration tests start a compiled plugin and real OpenCode processes against an isolated loopback model, not a live provider endpoint. `bun run test:integration:ci` runs the turn, conformance, agent-scope and multiplex subsets with the pinned OpenCode V2 binary used by CI.
 
 `secret-scan` suppresses trufflehog's raw report by default because verified findings can contain live credentials; set `SECRET_SCAN_VERBOSE=1` when you need the full local output.
 
