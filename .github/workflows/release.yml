@@ -119,35 +119,18 @@ jobs:
             -print -quit | grep -q .
           sha256sum archon-provider-opencode-community-* > checksums.txt
           cat checksums.txt
-      - name: Publish the release
+      - name: Verify the tag still points at the build commit
+        env:
+          EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
           set -eu
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            # --verify-tag refuses to create the tag from a branch.
-            gh release create "$TAG" release/* --verify-tag --generate-notes --title "$TAG"
-            exit 0
+          actual=$(git ls-remote origin "refs/tags/${TAG}^{}" | cut -f1)
+          if [ -z "$actual" ]; then
+            actual=$(git ls-remote origin "refs/tags/${TAG}" | cut -f1)
           fi
-
-          if [ "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = "true" ]; then
-            # Draft assets are private, so replacing them cannot break an install.
-            gh release upload "$TAG" release/* --clobber
-            gh release edit "$TAG" --draft=false
-            exit 0
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "Tag $TAG now points at ${actual:-nothing}; expected $EXPECTED_SHA" >&2
+            exit 1
           fi
-
-          # A published release is live. Add missing assets, preserve identical
-          # ones, and refuse to replace an asset whose bytes differ.
-          gh release view "$TAG" --json assets --jq '.assets[].name' > existing-assets.txt
-          mkdir -p existing
-          for file in release/*; do
-            name=$(basename "$file")
-            if grep -Fxq "$name" existing-assets.txt; then
-              gh release download "$TAG" --pattern "$name" --dir existing --clobber
-              if ! cmp -s "$file" "existing/$name"; then
-                echo "Published asset $name differs from this build; refusing to replace it." >&2
-                exit 1
-              fi
-            else
-              gh release upload "$TAG" "$file"
-            fi
-          done
+      - name: Publish the release
+        run: sh scripts/publish-release.sh "$TAG" release
