@@ -27,6 +27,17 @@ test("the local installer rejects a checkout outside the provider compatibility 
 			"compatibility range",
 		);
 	}
+	for (const version of [
+		"0.18.0 junk",
+		"0.18.0.0",
+		"v0.18.0",
+		"0.18",
+		" 0.18.0 ",
+	]) {
+		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
+			"not a valid semantic version",
+		);
+	}
 	for (const version of ["", "   ", undefined]) {
 		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
 			"no version",

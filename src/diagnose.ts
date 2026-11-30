@@ -6,16 +6,13 @@ import { promisify } from "node:util";
 import type { IAgentProvider } from "@archon/provider-contract";
 import pkg from "../package.json";
 import { SUPPORTED_OPENCODE_RANGE } from "./constants";
+import { isSemver } from "./semver";
 
 const exec = promisify(execFile);
 const TIMEOUT_MS = 10_000;
 const check = { id: "opencode-runtime", label: "OpenCode CLI" };
 const installRemedy =
 	"Install OpenCode 2.3.2 or newer within the 2.x series and add it to PATH.";
-// The SemVer 2.0.0 grammar. Bun's semver helpers accept trailing text such as
-// "2.3.2 junk", so validate the complete reported version before comparing it.
-const semverPattern =
-	/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
 
 type ProbeOptions = { signal?: AbortSignal; timeout: number };
 export type VersionProbe = (
@@ -40,11 +37,8 @@ function failed(message: string, remedy?: string) {
 	};
 }
 
-function isSemver(value: string) {
-	return semverPattern.test(value);
-}
-
 type PathCandidate = { path: string; executable: boolean };
+
 export type PathLookup = (
 	command: string,
 ) => Promise<PathCandidate | undefined>;
