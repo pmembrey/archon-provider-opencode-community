@@ -1,4 +1,5 @@
 import manifest from "../archon-plugin.json";
+import { isSemver } from "../src/semver.ts";
 
 export function assertSupportedArchon(
 	version: unknown,
@@ -7,6 +8,10 @@ export function assertSupportedArchon(
 	if (typeof version !== "string" || version.trim().length === 0)
 		throw new Error(
 			`Archon package.json has no version; this provider requires ${range}`,
+		);
+	if (!isSemver(version))
+		throw new Error(
+			`Archon package.json version ${version} is not a valid semantic version; this provider requires ${range}`,
 		);
 	if (!Bun.semver.satisfies(version, range))
 		throw new Error(
