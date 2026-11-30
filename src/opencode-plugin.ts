@@ -18,6 +18,16 @@ export interface TurnSettings {
 	};
 }
 
+type TurnState = {
+	submitted: boolean;
+	transport: "pending" | "enforced" | "unsupported";
+};
+
+type QueuedPrompt = {
+	messageID: string;
+	tagged: boolean;
+};
+
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -114,9 +124,12 @@ export default {
 		const settings: TurnSettings = JSON.parse(
 			await readFile(ctx.options.settings, "utf8"),
 		);
-		let activeSession: string | undefined;
-		let submitted = false;
-		let transport: "pending" | "enforced" | "unsupported" = "pending";
+		// The provider normally gives each turn its own service, so this map holds
+		// one entry. A multiplexed service keeps one entry per token-bearing
+		// session. A prompt that is queued behind a running turn is applied only
+		// when its message appears in a request context.
+		const turns = new Map<string, TurnState>();
+		const queued = new Map<string, QueuedPrompt[]>();
 		if (settings.agent) {
 			const { id, description, prompt, enabled, disabled } = settings.agent;
 			// V1 toggles only the named tools. Promote an explicitly enabled V2 tool
@@ -137,11 +150,26 @@ export default {
 			);
 		}
 		await ctx.session.hook("retry", (event) => {
-			if (event.sessionID === activeSession) event.decision = { retry: false };
+			if (turns.has(event.sessionID)) event.decision = { retry: false };
 		});
 		await ctx.session.hook("prompt", (event) => {
-			if (event.metadata?.archonTurn === settings.token)
-				activeSession = event.sessionID;
+			const tagged = event.metadata?.archonTurn === settings.token;
+			// OpenCode calls this hook when the prompt is queued, not when it is
+			// delivered. Keep a running turn's state until the queued prompt is
+			// actually used to build a request.
+			if (turns.has(event.sessionID)) {
+				let pending = queued.get(event.sessionID);
+				if (!pending) {
+					pending = [];
+					queued.set(event.sessionID, pending);
+				}
+				pending.push({
+					messageID: String(event.messageID),
+					tagged,
+				});
+			} else if (tagged) {
+				turns.set(event.sessionID, { submitted: false, transport: "pending" });
+			}
 		});
 		const schema = settings.schema;
 		if (schema) {
@@ -153,34 +181,54 @@ export default {
 					options: { codemode: false },
 					input: schema,
 					execute: async (_input, context) => {
-						if (context.sessionID !== activeSession || submitted)
+						const state = turns.get(context.sessionID);
+						if (!state || state.submitted)
 							throw new Error("Result tool is inactive for this session");
-						if (transport !== "enforced") {
-							transport = "unsupported";
+						if (state.transport !== "enforced") {
+							state.transport = "unsupported";
 							throw new Error(
 								"OpenCode driver did not use a supported structured-output transport",
 							);
 						}
-						submitted = true;
+						state.submitted = true;
 						return { content: "Result submitted. The work is complete." };
 					},
 				}),
 			);
 		}
 		await ctx.session.hook("context", (event) => {
-			if (event.sessionID !== activeSession) {
+			const pending = queued.get(event.sessionID);
+			if (pending) {
+				const index = pending.findIndex((entry) =>
+					event.messages.some(
+						(message) => String(message.id) === entry.messageID,
+					),
+				);
+				if (index >= 0) {
+					const [entry] = pending.splice(index, 1);
+					if (pending.length === 0) queued.delete(event.sessionID);
+					if (entry.tagged)
+						turns.set(event.sessionID, {
+							submitted: false,
+							transport: "pending",
+						});
+					else turns.delete(event.sessionID);
+				}
+			}
+			const state = turns.get(event.sessionID);
+			if (!state) {
 				delete event.tools[settings.tool];
 				return;
 			}
 			if (settings.system)
 				event.system.push({ type: "text", text: settings.system });
 			if (!schema) return;
-			if (transport === "unsupported")
+			if (state.transport === "unsupported")
 				throw new Error(
 					"OpenCode driver did not use a supported structured-output transport",
 				);
-			transport = "pending";
-			if (submitted) {
+			state.transport = "pending";
+			if (state.submitted) {
 				// V2 starts another model step after a completed tool. No more actions are needed.
 				event.tools = {};
 				event.system.push({
@@ -198,23 +246,44 @@ export default {
 				});
 			}
 		});
+		await ctx.session.hook("experimental.idle", (event) => {
+			// The final model step has finished. A later synthetic or operator
+			// request in this session must not inherit the submitted turn.
+			turns.delete(event.sessionID);
+			queued.delete(event.sessionID);
+		});
+		// Interruption and failure do not run the idle hook. Retire the active
+		// turn from the terminal event, but keep queued prompts for delivery.
+		const lifecycle = new AbortController();
+		const events = (async () => {
+			try {
+				for await (const event of ctx.event.subscribe({
+					signal: lifecycle.signal,
+				})) {
+					if (
+						event.type === "session.execution.succeeded" ||
+						event.type === "session.execution.failed" ||
+						event.type === "session.execution.interrupted"
+					)
+						turns.delete(event.data.sessionID);
+				}
+			} catch {
+				// Plugin teardown or a closed event stream.
+			}
+		})();
 		if (schema) {
-			const constrain = (body: unknown) => {
+			const constrain = (state: TurnState, body: unknown) => {
 				const constrained = requireResultTool(body, settings.tool);
 				// A native no-tools step leaves the request unchanged and cannot submit.
-				transport = constrained === body ? "unsupported" : "enforced";
+				state.transport = constrained === body ? "unsupported" : "enforced";
 				return constrained;
 			};
 			await ctx.session.hook("http.request", async (event) => {
-				if (
-					event.sessionID !== activeSession ||
-					event.kind !== "primary" ||
-					submitted
-				)
-					return;
+				const state = turns.get(event.sessionID);
+				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
 					const original = event.request;
-					const body = constrain(await original.clone().json());
+					const body = constrain(state, await original.clone().json());
 					const headers = new Headers(original.headers);
 					headers.delete("content-length");
 					event.request = new Request(original, {
@@ -222,28 +291,30 @@ export default {
 						body: JSON.stringify(body),
 					});
 				} catch {
-					transport = "unsupported";
+					state.transport = "unsupported";
 					throw new Error(
 						"OpenCode needs a supported structured-output transport with a readable JSON HTTP request containing the result tool",
 					);
 				}
 			});
 			await ctx.session.hook("experimental.ws.send", (event) => {
-				if (
-					event.sessionID !== activeSession ||
-					event.kind !== "primary" ||
-					submitted
-				)
-					return;
+				const state = turns.get(event.sessionID);
+				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
-					event.frame = JSON.stringify(constrain(JSON.parse(event.frame)));
+					event.frame = JSON.stringify(
+						constrain(state, JSON.parse(event.frame)),
+					);
 				} catch {
-					transport = "unsupported";
+					state.transport = "unsupported";
 					throw new Error(
 						"OpenCode needs a supported structured-output transport with a JSON WebSocket frame containing the result tool",
 					);
 				}
 			});
 		}
+		return () => {
+			lifecycle.abort();
+			return events;
+		};
 	},
 } satisfies Plugin.Plugin;

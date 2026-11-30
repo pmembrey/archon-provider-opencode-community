@@ -190,6 +190,231 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 	}
 });
 
+test("structured turn state is isolated per session", async () => {
+	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { default: plugin } = await import("../src/opencode-plugin");
+	const dir = await mkdtemp(join(tmpdir(), "oc-sessions-"));
+	try {
+		const file = join(dir, "settings.json");
+		await writeFile(
+			file,
+			JSON.stringify({ token: "once", tool: name, schema }),
+		);
+		type PromptEvent = {
+			sessionID: string;
+			messageID: string;
+			metadata: Record<string, string>;
+		};
+		type ContextEvent = {
+			sessionID: string;
+			messages: { id: string }[];
+			tools: Record<string, unknown>;
+			system: { type: string; text: string }[];
+		};
+		type HttpEvent = {
+			sessionID: string;
+			kind: string;
+			request: Request;
+		};
+		type RetryEvent = { sessionID: string; decision?: { retry: boolean } };
+		type Run = (
+			input: unknown,
+			context: { sessionID: string },
+		) => Promise<{ content: string }>;
+		let run: Run | undefined;
+		const handlers: {
+			prompt?: (event: PromptEvent) => void;
+			context?: (event: ContextEvent) => void;
+			http?: (event: HttpEvent) => Promise<void>;
+			retry?: (event: RetryEvent) => void;
+			idle?: (event: { sessionID: string }) => void;
+		} = {};
+		type LifecycleEvent = { type: string; data: { sessionID: string } };
+		const eventQueue: LifecycleEvent[] = [];
+		const eventWaiters: ((value: IteratorResult<LifecycleEvent>) => void)[] =
+			[];
+		const emitEvent = (event: LifecycleEvent) => {
+			const waiter = eventWaiters.shift();
+			if (waiter) waiter({ done: false, value: event });
+			else eventQueue.push(event);
+		};
+		const eventStream = {
+			[Symbol.asyncIterator]: () => ({
+				next: () =>
+					new Promise<IteratorResult<LifecycleEvent>>((resolve) => {
+						const queuedEvent = eventQueue.shift();
+						if (queuedEvent) resolve({ done: false, value: queuedEvent });
+						else eventWaiters.push(resolve);
+					}),
+				return: async () => ({ done: true, value: undefined }),
+			}),
+		};
+		const context = {
+			options: { settings: file },
+			event: { subscribe: () => eventStream },
+			session: {
+				hook: (kind: string, handler: unknown) => {
+					if (kind === "prompt")
+						handlers.prompt = handler as (event: PromptEvent) => void;
+					if (kind === "context")
+						handlers.context = handler as (event: ContextEvent) => void;
+					if (kind === "http.request")
+						handlers.http = handler as (event: HttpEvent) => Promise<void>;
+					if (kind === "retry")
+						handlers.retry = handler as (event: RetryEvent) => void;
+					if (kind === "experimental.idle")
+						handlers.idle = handler as (event: { sessionID: string }) => void;
+				},
+			},
+			tool: {
+				transform: (
+					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
+				) =>
+					register({
+						add: (tool) => {
+							run = tool.execute;
+						},
+					}),
+			},
+		};
+		await plugin.setup(
+			context as unknown as Parameters<typeof plugin.setup>[0],
+		);
+
+		const prompt = (
+			sessionID: string,
+			messageID: string,
+			metadata: Record<string, string> = { archonTurn: "once" },
+		) => handlers.prompt!({ sessionID, messageID, metadata });
+		const enterContext = (sessionID: string, messageIDs: string[] = []) => {
+			const event: ContextEvent = {
+				sessionID,
+				messages: messageIDs.map((id) => ({ id })),
+				tools: { [name]: {}, read: {} },
+				system: [],
+			};
+			handlers.context!(event);
+			return event;
+		};
+		const send = async (sessionID: string) => {
+			const event: HttpEvent = {
+				sessionID,
+				kind: "primary",
+				request: new Request("http://fixture.invalid", {
+					method: "POST",
+					body: JSON.stringify({
+						tools: [
+							{ type: "function", function: { name, parameters: schema } },
+							{ type: "function", function: { name: "read", parameters: {} } },
+						],
+					}),
+				}),
+			};
+			await handlers.http!(event);
+			return JSON.parse(await event.request.text());
+		};
+
+		prompt("a", "a1");
+		enterContext("a");
+		expect((await send("a")).tool_choice).toBe("required");
+		prompt("b", "b1");
+		enterContext("b");
+		expect((await send("b")).tool_choice).toBe("required");
+
+		const retryA: RetryEvent = { sessionID: "a" };
+		handlers.retry!(retryA);
+		expect(retryA.decision).toEqual({ retry: false });
+
+		await expect(run!({ count: 1 }, { sessionID: "a" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		await expect(run!({ count: 2 }, { sessionID: "a" })).rejects.toThrow(
+			/inactive/,
+		);
+		await expect(run!({ count: 3 }, { sessionID: "b" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+
+		const finished = enterContext("a");
+		expect(finished.tools).toEqual({});
+		expect(finished.system.map((part) => part.text)).toContain(
+			"The final result has been submitted. Finish the turn now.",
+		);
+		handlers.idle!({ sessionID: "a" });
+		const reopened = enterContext("a");
+		expect(reopened.tools).not.toHaveProperty(name);
+		expect(reopened.tools).toHaveProperty("read");
+		await expect(run!({ count: 4 }, { sessionID: "a" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		// A queued prompt must not revoke a result that is still in flight.
+		prompt("q", "q1");
+		enterContext("q");
+		expect((await send("q")).tool_choice).toBe("required");
+		prompt("q", "q-follow", {});
+		await expect(run!({ count: 5 }, { sessionID: "q" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		const untaggedDelivery = enterContext("q", ["q-follow"]);
+		expect(untaggedDelivery.tools).not.toHaveProperty(name);
+		expect(untaggedDelivery.tools).toHaveProperty("read");
+		await expect(run!({ count: 6 }, { sessionID: "q" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		prompt("t", "t1");
+		enterContext("t");
+		expect((await send("t")).tool_choice).toBe("required");
+		prompt("t", "t-follow");
+		await expect(run!({ count: 7 }, { sessionID: "t" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		const taggedDelivery = enterContext("t", ["t-follow"]);
+		expect(taggedDelivery.tools).toHaveProperty(name);
+		expect((await send("t")).tool_choice).toBe("required");
+		await expect(run!({ count: 8 }, { sessionID: "t" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		await expect(run!({ count: 9 }, { sessionID: "t" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		const unrelated = enterContext("d");
+		expect(unrelated.tools).not.toHaveProperty(name);
+
+		// Terminal events retire the active turn but keep a queued prompt.
+		prompt("f", "f1");
+		enterContext("f");
+		expect((await send("f")).tool_choice).toBe("required");
+		prompt("f", "f-follow");
+		emitEvent({ type: "session.execution.failed", data: { sessionID: "f" } });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const afterFailure = enterContext("f", ["f-follow"]);
+		expect(afterFailure.tools).toHaveProperty(name);
+		expect((await send("f")).tool_choice).toBe("required");
+		await expect(
+			run!({ count: 10 }, { sessionID: "f" }),
+		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
+
+		prompt("g", "g1");
+		enterContext("g");
+		expect((await send("g")).tool_choice).toBe("required");
+		emitEvent({
+			type: "session.execution.interrupted",
+			data: { sessionID: "g" },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const afterInterrupt = enterContext("g");
+		expect(afterInterrupt.tools).not.toHaveProperty(name);
+		expect(afterInterrupt.tools).toHaveProperty("read");
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("forcing a terminal tool does not widen an operator's narrower tool choice", () => {
 	const choice = { type: "function", function: { name: "read" } };
 	const chat = {
