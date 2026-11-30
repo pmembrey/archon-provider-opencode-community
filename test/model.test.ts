@@ -20,6 +20,8 @@ test("model discovery distinguishes an empty catalog from an invalid service res
 		{ data: null },
 		{ data: [null] },
 		{ data: [{ id: "x" }] },
+		{ data: [{ providerID: "custom", id: "", name: "" }] },
+		{ data: [{ providerID: "", id: "gpt-4", name: "GPT-4" }] },
 	]) {
 		await expect(catalog(Response.json(body))).rejects.toThrow(
 			/^OpenCode returned an invalid model catalog/,

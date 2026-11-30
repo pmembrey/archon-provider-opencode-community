@@ -76,6 +76,7 @@ A higher-priority native policy can explicitly allow an ambient plugin despite t
 bun run typecheck
 bun run lint
 bun run test
+bun run secret-scan
 OPENCODE_V2_BIN=/path/to/v2/opencode bun run test:integration
 ```
 
@@ -92,7 +93,7 @@ bun run test:integration
 
 The differential compares against Archon's bundled V1 adapter across a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections: the bundled adapter echoes the user prompt as assistant text and omits the structured answer stored by V1, while this plugin returns the assistant's own text and the validated structured answer. The approved parity scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
 
-Pushes to `main` and pull requests run the same scanners as the local `secret-scan` script (gitleaks and trufflehog) in CI via [`.github/workflows/secret-scan.yml`](.github/workflows/secret-scan.yml).
+Pushes to `main` and pull requests run CI via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): a `checks` job (typecheck, lint and the `test/` unit suite on pinned Bun 1.3.14) and a `secret-scan` job that runs `scripts/secret-scan.sh` against the full git history with checksum-pinned gitleaks and trufflehog downloads (trufflehog gates on verified findings).
 
 The vendored provider contract comes directly from the pinned Archon tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
 

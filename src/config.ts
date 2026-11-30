@@ -24,6 +24,71 @@ function hasSubstitution(value: string) {
 	return value.includes("{env:") || value.includes("{file:");
 }
 
+// One predicate filters every copied rule list (`policies` and `permissions`).
+// A trailing allow-shaped rule that could match a default denial drops out of
+// the copy (the `integration.use` umbrella in any spelling, wildcard or
+// unqualified `mcp.use`, and undeclared `skill.use`), and a rule hiding a
+// scoped grant behind a substitution rejects the whole overlay. Restrictive
+// deny/ask rules and rules that cannot re-open a scoped denial (provider
+// settings such as `provider.use`, per-tool rules such as `read`) stay
+// authoritative as copied.
+function copiedGrants(
+	rules: unknown[],
+	allowedSkills: Set<string>,
+	directory: string,
+) {
+	return rules.filter((rule) => {
+		if (
+			!isRecord(rule) ||
+			typeof rule.action !== "string" ||
+			typeof rule.effect !== "string" ||
+			typeof rule.resource !== "string"
+		)
+			throw new Error(
+				"Cannot extend OPENCODE_CONFIG_CONTENT: expected an inline rule with action, effect and resource",
+			);
+		const { action, effect, resource } = rule;
+		checkScopeFields(rule, ["action", "effect", "resource"]);
+		if (effect === "deny") return true;
+		// V2 also accepts the V1-style integration.use resource prefixes.
+		const grant =
+			action === "integration.use"
+				? scopedCapabilities.find((kind) => resource.startsWith(`${kind}:`))
+				: undefined;
+		const grantAction = grant ? `${grant}.use` : action;
+		const grantResource = grant ? resource.slice(grant.length + 1) : resource;
+		// Native substitutions run after the overlay is built, so an
+		// unresolved selector could turn an apparent unrelated rule into a
+		// capability grant.
+		const dynamicAction = couldResolveTo(grantAction, [
+			...scopedActions,
+			"integration.use",
+		]);
+		const dynamicGrant =
+			(scopedActions.includes(grantAction) ||
+				grantAction === "integration.use") &&
+			couldResolveTo(effect, ["allow"]);
+		const prefix = resource.split(substitution, 1)[0];
+		const dynamicLegacyPrefix =
+			grantAction === "integration.use" &&
+			prefix !== resource &&
+			scopedCapabilities.some((kind) => `${kind}:`.startsWith(prefix));
+		if (dynamicAction || dynamicGrant || dynamicLegacyPrefix)
+			throw new Error(
+				"Cannot extend OPENCODE_CONFIG_CONTENT: inline policy substitutions make the workflow capability scope ambiguous",
+			);
+		if (effect !== "allow") return true;
+		// An unscoped integration grant (wildcard, `agent:*` or a raw id)
+		// re-opens the scoped denials it trails, so the umbrella action drops
+		// unless it names a declared grant exactly.
+		if (grantAction === "integration.use") return false;
+		if (grantAction === "plugin.use") return grantResource === directory;
+		if (grantAction === "mcp.use") return false;
+		if (grantAction === "skill.use") return allowedSkills.has(grantResource);
+		return true;
+	});
+}
+
 // Match only fixed text around native substitutions, without reading their values.
 function couldResolveTo(value: string, names: readonly string[]) {
 	const parts = value.split(substitution);
@@ -55,6 +120,8 @@ function inheritedOverlay(value: string | undefined): Record<string, unknown> {
 		if (
 			isRecord(overlay) &&
 			(overlay.policies === undefined || Array.isArray(overlay.policies)) &&
+			(overlay.permissions === undefined ||
+				Array.isArray(overlay.permissions)) &&
 			(overlay.plugins === undefined || Array.isArray(overlay.plugins)) &&
 			(overlay.agents === undefined || isRecord(overlay.agents))
 		)
@@ -127,12 +194,13 @@ export async function prepareConfig(
 	const inherited = inheritedOverlay(parentEnv.OPENCODE_CONFIG_CONTENT);
 	checkScopeFields(inherited, [
 		"policies",
+		"permissions",
 		"plugins",
 		"agents",
 		"experimental",
 	]);
 	if (isRecord(inherited.experimental))
-		checkScopeFields(inherited.experimental, ["policies"]);
+		checkScopeFields(inherited.experimental, ["policies", "permissions"]);
 	const token = randomUUID();
 	const agent = named && `archon-${token}`;
 	const definition = named?.[1];
@@ -205,6 +273,12 @@ export async function prepareConfig(
 			...(Array.isArray(experimental.policies) ? experimental.policies : []),
 			...(Array.isArray(inherited.policies) ? inherited.policies : []),
 		];
+		const originalPermissions: unknown[] = [
+			...(Array.isArray(experimental.permissions)
+				? experimental.permissions
+				: []),
+			...(Array.isArray(inherited.permissions) ? inherited.permissions : []),
+		];
 		const policies = [
 			...scopedActions.map((action) => ({
 				action,
@@ -217,58 +291,16 @@ export async function prepareConfig(
 				effect: "allow",
 			})),
 			{ action: "plugin.use", resource: directory, effect: "allow" },
-			...originalPolicies.filter((rule) => {
-				if (
-					!isRecord(rule) ||
-					typeof rule.action !== "string" ||
-					typeof rule.effect !== "string" ||
-					typeof rule.resource !== "string"
-				)
-					throw new Error(
-						"Cannot extend OPENCODE_CONFIG_CONTENT: expected an inline policy with action, effect and resource",
-					);
-				const { resource: nativeResource } = rule;
-				checkScopeFields(rule, ["action", "effect", "resource"]);
-				if (rule.effect === "deny") return true;
-				// V2 also accepts the V1-style integration.use resource prefixes.
-				const legacy =
-					rule.action === "integration.use"
-						? scopedCapabilities.find((kind) =>
-								nativeResource.startsWith(`${kind}:`),
-							)
-						: undefined;
-				const action = legacy ? `${legacy}.use` : rule.action;
-				const resource = legacy
-					? nativeResource.slice(legacy.length + 1)
-					: nativeResource;
-				// Native substitutions run after this overlay is built. An unresolved
-				// selector could turn an apparent unrelated rule into a capability grant.
-				const dynamicAction = couldResolveTo(action, [
-					...scopedActions,
-					"integration.use",
-				]);
-				const dynamicGrant =
-					scopedActions.includes(action) &&
-					couldResolveTo(rule.effect, ["allow"]);
-				const prefix = nativeResource.split(substitution, 1)[0];
-				const dynamicLegacyPrefix =
-					action === "integration.use" &&
-					prefix !== nativeResource &&
-					scopedCapabilities.some((kind) => `${kind}:`.startsWith(prefix));
-				if (dynamicAction || dynamicGrant || dynamicLegacyPrefix)
-					throw new Error(
-						"Cannot extend OPENCODE_CONFIG_CONTENT: inline policy substitutions make the workflow capability scope ambiguous",
-					);
-				if (rule.effect !== "allow") return true;
-				if (action === "plugin.use") return resource === directory;
-				if (action === "mcp.use") return false;
-				if (action === "skill.use") return allowedSkills.has(resource);
-				return true;
-			}),
+			...copiedGrants(originalPolicies, allowedSkills, directory),
 		];
+		const permissions = copiedGrants(
+			originalPermissions,
+			allowedSkills,
+			directory,
+		);
 		const agents = isRecord(inherited.agents) ? inherited.agents : {};
 		if (agent && definition) {
-			const permissions = disabled.map((action) => ({
+			const agentPermissions = disabled.map((action) => ({
 				action,
 				resource: "*",
 				effect: "deny",
@@ -276,13 +308,29 @@ export async function prepareConfig(
 			agents[agent] = {
 				mode: "primary",
 				steps: definition.maxTurns,
-				permissions,
+				permissions: agentPermissions,
 			};
 		}
+		// Copying either permission channel unfiltered could re-open the
+		// default denials exactly like a trailing copied policy: the explicit
+		// `permissions` key placed after `...inherited` overrides the copied
+		// top-level list, and the rebuilt `experimental` object clears the
+		// copied experimental channels instead of spreading them back.
 		const overlay = {
 			...inherited,
-			...(Array.isArray(experimental.policies)
-				? { experimental: { ...experimental, policies: [] } }
+			...(Array.isArray(inherited.permissions) ||
+			Array.isArray(experimental.permissions)
+				? { permissions }
+				: {}),
+			...(Array.isArray(experimental.policies) ||
+			Array.isArray(experimental.permissions)
+				? {
+						experimental: {
+							...experimental,
+							policies: [],
+							permissions: [],
+						},
+					}
 				: {}),
 			agents,
 			policies,

@@ -186,6 +186,71 @@ test("inline config cannot shadow a scope field through a substituted property n
 	}
 });
 
+// Copied permission lists use the same {action, resource, effect} rule shape
+// as `policies`, and a trailing allow-shaped entry could re-open the same
+// scope denials there, so every copied permission channel merges into the
+// one filtered list that overrides the unfiltered spread of the native
+// document instead of being copied back verbatim.
+test("copied permission channels drop ambient grants while native settings survive", async () => {
+	const providers = { custom: { name: "Custom" } };
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify({
+			providers,
+			permissions: [
+				{ action: "read", resource: "**/*.env", effect: "deny" },
+				{ action: "provider.use", resource: "custom", effect: "allow" },
+				{ action: "integration.use", resource: "plugin:*", effect: "allow" },
+			],
+			experimental: {
+				permissions: [
+					{ action: "mcp.use", resource: "*", effect: "allow" },
+					{ action: "skill.use", resource: "ambient", effect: "allow" },
+				],
+			},
+		}),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.permissions).toEqual([
+			{ action: "read", resource: "**/*.env", effect: "deny" },
+			{ action: "provider.use", resource: "custom", effect: "allow" },
+		]);
+		expect(overlay.experimental.permissions).toEqual([]);
+		expect(overlay.experimental.policies).toEqual([]);
+		expect(overlay.providers).toEqual(providers);
+	} finally {
+		await scope.cleanup();
+	}
+});
+
+test("copied permission rules cannot shadow or slip past the scope filter", async () => {
+	for (const content of [
+		// Rules without a verifiable action, effect and resource are rejected
+		// instead of copied, and so are property names whose substitution
+		// could resolve to a checked scope field like `permissions`.
+		JSON.stringify({ permissions: [{ action: "read" }] }),
+		JSON.stringify({
+			permissions: [{ action: "{env:ACTION}", effect: "allow", resource: "*" }],
+		}),
+		JSON.stringify({
+			"per{env:X}ons": [{ action: "read", resource: "*", effect: "deny" }],
+		}),
+		JSON.stringify({
+			experimental: {
+				"pe{env:X}ons": [{ action: "mcp.use", resource: "*", effect: "allow" }],
+			},
+		}),
+	]) {
+		const prepare = async () => {
+			const scope = await prepareConfig({}, undefined, {
+				OPENCODE_CONFIG_CONTENT: content,
+			});
+			await scope.cleanup();
+		};
+		await expect(prepare()).rejects.toThrow(/OPENCODE_CONFIG_CONTENT/);
+	}
+});
+
 function catalogClient(dataAt: (path: string) => unknown[]) {
 	async function get(request: RequestInfo | URL) {
 		const path = new URL(
