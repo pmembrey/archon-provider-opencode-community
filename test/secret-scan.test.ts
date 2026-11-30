@@ -16,6 +16,7 @@ async function makeScanner(dir: string, name: string, exitCode: number) {
 async function runScan(
 	dir: string,
 	missing: "gitleaks" | "trufflehog" | undefined,
+	extraEnv: Record<string, string> = {},
 ) {
 	const env = {
 		...process.env,
@@ -27,6 +28,7 @@ async function runScan(
 			missing === "trufflehog"
 				? join(dir, "missing-trufflehog")
 				: join(dir, "trufflehog"),
+		...extraEnv,
 	};
 	const proc = Bun.spawn(["sh", "scripts/secret-scan.sh"], {
 		cwd: repoRoot,
@@ -65,17 +67,34 @@ test("both scanners run and exit 0 when clean", async () => {
 		const { stdout, exitCode } = await runScan(dir, undefined);
 		expect(exitCode).toBe(0);
 		expect(stdout).toContain("gitleaks ran");
-		expect(stdout).toContain("trufflehog ran");
+		expect(stdout).toContain("== trufflehog ==");
+		// trufflehog prints verified secret values, so its output stays out of CI.
+		expect(stdout).not.toContain("trufflehog ran");
+
+		const verbose = await runScan(dir, undefined, {
+			SECRET_SCAN_VERBOSE: "1",
+		});
+		expect(verbose.exitCode).toBe(0);
+		expect(verbose.stdout).toContain("trufflehog ran");
 	});
 });
 
-test("findings from either scanner fail the combined run", async () => {
+test("findings from either scanner fail the combined run with both statuses", async () => {
 	await withScanners(1, 0, undefined, async (dir) => {
-		const { stdout, stderr, exitCode } = await runScan(dir, undefined);
+		const { stderr, exitCode } = await runScan(dir, undefined);
 		expect(exitCode).toBe(1);
-		expect(stdout).toContain("gitleaks ran");
-		expect(stdout).toContain("trufflehog ran");
-		expect(stderr).toContain("findings reported");
+		expect(stderr).toContain("scanner reported findings or failed");
+		expect(stderr).toContain("gitleaks: 1");
+		expect(stderr).toContain("trufflehog: 0");
+	});
+});
+
+test("a scanner crash is reported separately from a clean scanner", async () => {
+	await withScanners(7, 3, undefined, async (dir) => {
+		const { stderr, exitCode } = await runScan(dir, undefined);
+		expect(exitCode).toBe(1);
+		expect(stderr).toContain("gitleaks: 7");
+		expect(stderr).toContain("trufflehog: 3");
 	});
 });
 
@@ -92,26 +111,36 @@ test("a missing trufflehog never hides gitleaks findings", async () => {
 	await withScanners(1, 0, "trufflehog", async (dir) => {
 		const { stdout, stderr, exitCode } = await runScan(dir, "trufflehog");
 		expect(stdout).toContain("gitleaks ran");
-		expect(stderr).toContain("findings reported");
+		expect(stderr).toContain("scanner reported findings or failed");
 		expect(exitCode).toBe(1);
 	});
 });
 
 test("a missing gitleaks never suppresses trufflehog", async () => {
-	await withScanners(1, 0, "gitleaks", async (dir) => {
+	await withScanners(0, 0, "gitleaks", async (dir) => {
 		const { stdout, stderr, exitCode } = await runScan(dir, "gitleaks");
-		expect(stdout).toContain("trufflehog ran");
+		expect(stdout).toContain("== trufflehog ==");
 		expect(stderr).toContain("missing scanner '");
 		expect(exitCode).toBe(2);
+	});
+});
+
+test("trufflehog findings survive a missing gitleaks", async () => {
+	await withScanners(0, 1, "gitleaks", async (dir) => {
+		const { stderr, exitCode } = await runScan(dir, "gitleaks");
+		expect(exitCode).toBe(1);
+		expect(stderr).toContain("missing scanner '");
+		expect(stderr).toContain("gitleaks: not run");
+		expect(stderr).toContain("trufflehog: 1");
 	});
 });
 
 test("both scanners missing reports the combined failure", async () => {
 	await withScanners(1, 1, "gitleaks", async (dir) => {
 		await rm(join(dir, "trufflehog"), { force: true });
-		const { stdout, stderr, exitCode } = await runScan(dir, "gitleaks");
-		expect(stdout).not.toContain("trufflehog ran");
-		expect(stderr).toContain("missing scanner '");
+		const { stderr, exitCode } = await runScan(dir, "gitleaks");
+		expect(stderr.match(/missing scanner/g)?.length).toBe(2);
+		expect(stderr).toContain("one or more scanners are missing");
 		expect(exitCode).toBe(2);
 	});
 });
