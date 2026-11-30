@@ -420,3 +420,32 @@ test("an environment-supplied integration.use effect is preserved verbatim", asy
 		await scope.cleanup();
 	}
 });
+
+test("a literal ask with a substituted action is preserved like a deny", async () => {
+	const native = {
+		permissions: [
+			{ action: "{env:REVIEW_TOOL}", effect: "ask", resource: "notes.txt" },
+		],
+		policies: [
+			{ action: "{env:REVIEW_TOOL}", effect: "ask", resource: "notes.txt" },
+		],
+	};
+	const scope = await prepareConfig({}, undefined, {
+		OPENCODE_CONFIG_CONTENT: JSON.stringify(native),
+	});
+	try {
+		const overlay = JSON.parse(scope.env.OPENCODE_CONFIG_CONTENT!);
+		expect(overlay.permissions).toContainEqual({
+			action: "{env:REVIEW_TOOL}",
+			effect: "ask",
+			resource: "notes.txt",
+		});
+		expect(overlay.policies).toContainEqual({
+			action: "{env:REVIEW_TOOL}",
+			effect: "ask",
+			resource: "notes.txt",
+		});
+	} finally {
+		await scope.cleanup();
+	}
+});

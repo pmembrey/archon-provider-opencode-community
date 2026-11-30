@@ -51,7 +51,11 @@ function copiedGrants(
 			);
 		const { action, effect, resource } = rule;
 		checkScopeFields(rule, ["action", "effect", "resource"]);
-		if (effect === "deny") return true;
+		// A literal restrictive effect is kept as-is, exactly like a deny,
+		// whatever the action and resource resolve to natively: both are
+		// prompting/denying answers that cannot re-open the scoped denials
+		// the workflow installs.
+		if (effect === "deny" || effect === "ask") return true;
 		// V2 also accepts the V1-style integration.use resource prefixes.
 		const grant =
 			action === "integration.use"
