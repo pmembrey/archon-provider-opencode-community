@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import raw from "../archon-plugin.json";
 import pkg from "../package.json";
-import { checksumForAsset } from "./release.ts";
+import { assertSupportedArchon, checksumForAsset } from "./release.ts";
 
 const repo = resolve(import.meta.dirname, "..");
 const checkout = process.argv[2];
@@ -37,6 +37,7 @@ const commit = execFileSync("git", ["rev-parse", "HEAD"], {
 	encoding: "utf8",
 }).trim();
 const { version } = await Bun.file(join(source, "package.json")).json();
+assertSupportedArchon(version, manifest.compatibility.archon);
 const os = process.platform === "win32" ? "windows" : process.platform;
 const asset = pluginReleaseAsset(
 	manifest.executable,
