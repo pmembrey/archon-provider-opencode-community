@@ -18,6 +18,11 @@ export interface TurnSettings {
 	};
 }
 
+type TurnState = {
+	submitted: boolean;
+	transport: "pending" | "enforced" | "unsupported";
+};
+
 function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -114,9 +119,10 @@ export default {
 		const settings: TurnSettings = JSON.parse(
 			await readFile(ctx.options.settings, "utf8"),
 		);
-		let activeSession: string | undefined;
-		let submitted = false;
-		let transport: "pending" | "enforced" | "unsupported" = "pending";
+		// The provider normally gives each turn its own service, so this map holds
+		// one entry. A multiplexed service keeps one entry per token-bearing
+		// session, and re-prompting a session replaces its entry.
+		const turns = new Map<string, TurnState>();
 		if (settings.agent) {
 			const { id, description, prompt, enabled, disabled } = settings.agent;
 			// V1 toggles only the named tools. Promote an explicitly enabled V2 tool
@@ -137,11 +143,15 @@ export default {
 			);
 		}
 		await ctx.session.hook("retry", (event) => {
-			if (event.sessionID === activeSession) event.decision = { retry: false };
+			if (turns.has(event.sessionID)) event.decision = { retry: false };
 		});
 		await ctx.session.hook("prompt", (event) => {
+			// A session starts a new turn on every prompt. Removing first also
+			// revokes the result tool when a session is re-prompted without the
+			// current turn token.
+			turns.delete(event.sessionID);
 			if (event.metadata?.archonTurn === settings.token)
-				activeSession = event.sessionID;
+				turns.set(event.sessionID, { submitted: false, transport: "pending" });
 		});
 		const schema = settings.schema;
 		if (schema) {
@@ -153,34 +163,36 @@ export default {
 					options: { codemode: false },
 					input: schema,
 					execute: async (_input, context) => {
-						if (context.sessionID !== activeSession || submitted)
+						const state = turns.get(context.sessionID);
+						if (!state || state.submitted)
 							throw new Error("Result tool is inactive for this session");
-						if (transport !== "enforced") {
-							transport = "unsupported";
+						if (state.transport !== "enforced") {
+							state.transport = "unsupported";
 							throw new Error(
 								"OpenCode driver did not use a supported structured-output transport",
 							);
 						}
-						submitted = true;
+						state.submitted = true;
 						return { content: "Result submitted. The work is complete." };
 					},
 				}),
 			);
 		}
 		await ctx.session.hook("context", (event) => {
-			if (event.sessionID !== activeSession) {
+			const state = turns.get(event.sessionID);
+			if (!state) {
 				delete event.tools[settings.tool];
 				return;
 			}
 			if (settings.system)
 				event.system.push({ type: "text", text: settings.system });
 			if (!schema) return;
-			if (transport === "unsupported")
+			if (state.transport === "unsupported")
 				throw new Error(
 					"OpenCode driver did not use a supported structured-output transport",
 				);
-			transport = "pending";
-			if (submitted) {
+			state.transport = "pending";
+			if (state.submitted) {
 				// V2 starts another model step after a completed tool. No more actions are needed.
 				event.tools = {};
 				event.system.push({
@@ -199,22 +211,18 @@ export default {
 			}
 		});
 		if (schema) {
-			const constrain = (body: unknown) => {
+			const constrain = (state: TurnState, body: unknown) => {
 				const constrained = requireResultTool(body, settings.tool);
 				// A native no-tools step leaves the request unchanged and cannot submit.
-				transport = constrained === body ? "unsupported" : "enforced";
+				state.transport = constrained === body ? "unsupported" : "enforced";
 				return constrained;
 			};
 			await ctx.session.hook("http.request", async (event) => {
-				if (
-					event.sessionID !== activeSession ||
-					event.kind !== "primary" ||
-					submitted
-				)
-					return;
+				const state = turns.get(event.sessionID);
+				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
 					const original = event.request;
-					const body = constrain(await original.clone().json());
+					const body = constrain(state, await original.clone().json());
 					const headers = new Headers(original.headers);
 					headers.delete("content-length");
 					event.request = new Request(original, {
@@ -222,23 +230,21 @@ export default {
 						body: JSON.stringify(body),
 					});
 				} catch {
-					transport = "unsupported";
+					state.transport = "unsupported";
 					throw new Error(
 						"OpenCode needs a supported structured-output transport with a readable JSON HTTP request containing the result tool",
 					);
 				}
 			});
 			await ctx.session.hook("experimental.ws.send", (event) => {
-				if (
-					event.sessionID !== activeSession ||
-					event.kind !== "primary" ||
-					submitted
-				)
-					return;
+				const state = turns.get(event.sessionID);
+				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
-					event.frame = JSON.stringify(constrain(JSON.parse(event.frame)));
+					event.frame = JSON.stringify(
+						constrain(state, JSON.parse(event.frame)),
+					);
 				} catch {
-					transport = "unsupported";
+					state.transport = "unsupported";
 					throw new Error(
 						"OpenCode needs a supported structured-output transport with a JSON WebSocket frame containing the result tool",
 					);

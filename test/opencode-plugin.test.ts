@@ -190,6 +190,148 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 	}
 });
 
+test("structured turn state is isolated per session", async () => {
+	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { default: plugin } = await import("../src/opencode-plugin");
+	const dir = await mkdtemp(join(tmpdir(), "oc-sessions-"));
+	try {
+		const file = join(dir, "settings.json");
+		await writeFile(
+			file,
+			JSON.stringify({ token: "once", tool: name, schema }),
+		);
+		type PromptEvent = {
+			sessionID: string;
+			metadata: Record<string, string>;
+		};
+		type ContextEvent = {
+			sessionID: string;
+			tools: Record<string, unknown>;
+			system: { type: string; text: string }[];
+		};
+		type HttpEvent = {
+			sessionID: string;
+			kind: string;
+			request: Request;
+		};
+		type RetryEvent = { sessionID: string; decision?: { retry: boolean } };
+		type Run = (
+			input: unknown,
+			context: { sessionID: string },
+		) => Promise<{ content: string }>;
+		let run: Run | undefined;
+		const handlers: {
+			prompt?: (event: PromptEvent) => void;
+			context?: (event: ContextEvent) => void;
+			http?: (event: HttpEvent) => Promise<void>;
+			retry?: (event: RetryEvent) => void;
+		} = {};
+		const context = {
+			options: { settings: file },
+			session: {
+				hook: (kind: string, handler: unknown) => {
+					if (kind === "prompt")
+						handlers.prompt = handler as (event: PromptEvent) => void;
+					if (kind === "context")
+						handlers.context = handler as (event: ContextEvent) => void;
+					if (kind === "http.request")
+						handlers.http = handler as (event: HttpEvent) => Promise<void>;
+					if (kind === "retry")
+						handlers.retry = handler as (event: RetryEvent) => void;
+				},
+			},
+			tool: {
+				transform: (
+					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
+				) =>
+					register({
+						add: (tool) => {
+							run = tool.execute;
+						},
+					}),
+			},
+		};
+		await plugin.setup(
+			context as unknown as Parameters<typeof plugin.setup>[0],
+		);
+
+		const prompt = (
+			sessionID: string,
+			metadata: Record<string, string> = { archonTurn: "once" },
+		) => handlers.prompt!({ sessionID, metadata });
+		const enterContext = (sessionID: string) => {
+			const event: ContextEvent = {
+				sessionID,
+				tools: { [name]: {} },
+				system: [],
+			};
+			handlers.context!(event);
+			return event;
+		};
+		const send = async (sessionID: string) => {
+			const event: HttpEvent = {
+				sessionID,
+				kind: "primary",
+				request: new Request("http://fixture.invalid", {
+					method: "POST",
+					body: JSON.stringify({
+						tools: [
+							{ type: "function", function: { name, parameters: schema } },
+							{ type: "function", function: { name: "read", parameters: {} } },
+						],
+					}),
+				}),
+			};
+			await handlers.http!(event);
+			return JSON.parse(await event.request.text());
+		};
+
+		prompt("a");
+		enterContext("a");
+		expect((await send("a")).tool_choice).toBe("required");
+		prompt("b");
+		enterContext("b");
+		expect((await send("b")).tool_choice).toBe("required");
+
+		const retryA: RetryEvent = { sessionID: "a" };
+		handlers.retry!(retryA);
+		expect(retryA.decision).toEqual({ retry: false });
+
+		await expect(run!({ count: 1 }, { sessionID: "a" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+		await expect(run!({ count: 2 }, { sessionID: "a" })).rejects.toThrow(
+			/inactive/,
+		);
+		await expect(run!({ count: 3 }, { sessionID: "b" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+
+		const finished = enterContext("a");
+		expect(finished.tools).toEqual({});
+		expect(finished.system.map((part) => part.text)).toContain(
+			"The final result has been submitted. Finish the turn now.",
+		);
+
+		prompt("c");
+		enterContext("c");
+		expect((await send("c")).tool_choice).toBe("required");
+		prompt("c", {});
+		const revoked = enterContext("c");
+		expect(revoked.tools).not.toHaveProperty(name);
+		await expect(run!({ count: 4 }, { sessionID: "c" })).rejects.toThrow(
+			/inactive/,
+		);
+
+		const unrelated = enterContext("d");
+		expect(unrelated.tools).not.toHaveProperty(name);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
 test("forcing a terminal tool does not widen an operator's narrower tool choice", () => {
 	const choice = { type: "function", function: { name: "read" } };
 	const chat = {
