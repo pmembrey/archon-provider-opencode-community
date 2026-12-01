@@ -257,7 +257,10 @@ test("structured turn state is isolated per session", async () => {
 			retry?: (event: RetryEvent) => void;
 			idle?: (event: { sessionID: string }) => void;
 		} = {};
-		type LifecycleEvent = { type: string; data: { sessionID: string } };
+		type LifecycleEvent = {
+			type: string;
+			data: { sessionID: string; inboxID?: string };
+		};
 		const eventQueue: LifecycleEvent[] = [];
 		const eventWaiters: ((value: IteratorResult<LifecycleEvent>) => void)[] =
 			[];
@@ -472,6 +475,37 @@ test("structured turn state is isolated per session", async () => {
 		const afterInterrupt = enterContext("g");
 		expect(afterInterrupt.tools).not.toHaveProperty(name);
 		expect(afterInterrupt.tools).toHaveProperty("read");
+
+		// Cancelled prompts leave the pending map; deleting a session clears both maps.
+		prompt("w", "w-cancel", {});
+		prompt("w", "w-keep");
+		emitEvent({
+			type: "session.inbox.cancelled",
+			data: { sessionID: "w", inboxID: "w-cancel" },
+		});
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const kept = enterContext("w", ["w-keep", "w-cancel"]);
+		expect(kept.tools).toHaveProperty(name);
+		expect((await send("w")).tool_choice).toBe("required");
+		await expect(
+			run!({ count: 14 }, { sessionID: "w" }),
+		).resolves.toMatchObject({ content: expect.stringContaining("submitted") });
+
+		prompt("x", "x-follow");
+		emitEvent({ type: "session.deleted", data: { sessionID: "x" } });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const deleted = enterContext("x", ["x-follow"]);
+		expect(deleted.tools).not.toHaveProperty(name);
+		expect(deleted.tools).toHaveProperty("read");
+
+		prompt("y", "y1");
+		enterContext("y", ["y1"]);
+		expect((await send("y")).tool_choice).toBe("required");
+		emitEvent({ type: "session.deleted", data: { sessionID: "y" } });
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const deletedActive = enterContext("y");
+		expect(deletedActive.tools).not.toHaveProperty(name);
+		expect(deletedActive.tools).toHaveProperty("read");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
