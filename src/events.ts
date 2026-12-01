@@ -322,14 +322,23 @@ function isTime(value: string) {
 	);
 }
 
+type Instant = {
+	/** Whole UTC seconds of the second containing this value. */
+	seconds: number;
+	/** 1 for the leap second itself, 0 for every ordinary value. */
+	leap: 0 | 1;
+	/** Fraction of that second, as written. */
+	fraction: string;
+};
+
 /**
- * An exact instant: whole UTC seconds plus the fraction as written. `Date` keeps only
- * milliseconds and its zero value is falsy, which is why the library's comparator
- * misses sub-millisecond bounds and treats 1970-01-01T00:00:00Z as absent.
+ * An exact instant: whole UTC seconds, a leap-second marker, and the fraction as
+ * written. `Date` keeps only milliseconds and its zero value is falsy, which is why the
+ * library's comparator misses sub-millisecond bounds and treats 1970-01-01T00:00:00Z as
+ * absent. The marker keeps 23:59:60 strictly between 23:59:59.999… and the following
+ * midnight instead of collapsing into it.
  */
-function instantOf(
-	value: string,
-): { seconds: number; fraction: string } | undefined {
+function instantOf(value: string): Instant | undefined {
 	const dateTime = dateTimePattern.exec(value);
 	if (dateTime !== null) {
 		const [
@@ -345,19 +354,20 @@ function instantOf(
 			offsetHour,
 			offsetMinute,
 		] = dateTime;
+		const leap = second === "60";
 		return {
-			seconds:
-				utcSeconds(
-					year,
-					month,
-					day,
-					hour,
-					minute,
-					Math.min(Number(second), 59),
-					sign,
-					offsetHour,
-					offsetMinute,
-				) + (second === "60" ? 1 : 0),
+			seconds: utcSeconds(
+				year,
+				month,
+				day,
+				hour,
+				minute,
+				leap ? 59 : Number(second),
+				sign,
+				offsetHour,
+				offsetMinute,
+			),
+			leap: leap ? 1 : 0,
 			fraction: fraction ?? "",
 		};
 	}
@@ -374,6 +384,7 @@ function instantOf(
 				Number(minute) * 60 +
 				Number(second) -
 				offset * 60,
+			leap: 0,
 			fraction: fraction ?? "",
 		};
 	}
@@ -386,6 +397,7 @@ function compareInstants(left: string, right: string) {
 	const b = instantOf(right);
 	if (a === undefined || b === undefined) return 0;
 	if (a.seconds !== b.seconds) return a.seconds < b.seconds ? -1 : 1;
+	if (a.leap !== b.leap) return a.leap < b.leap ? -1 : 1;
 	const width = Math.max(a.fraction.length, b.fraction.length);
 	const x = a.fraction.padEnd(width, "0");
 	const y = b.fraction.padEnd(width, "0");
@@ -414,6 +426,59 @@ function registerStrictFormat(
 		compare,
 	};
 	validator.addFormat(name, format);
+}
+
+const formatLimitKeywords = [
+	"formatMaximum",
+	"formatMinimum",
+	"formatExclusiveMaximum",
+	"formatExclusiveMinimum",
+] as const;
+
+/** Validators for the formats whose limits this package orders itself. */
+const strictValidators: Readonly<
+	Record<string, ((value: string) => boolean) | undefined>
+> = {
+	"date-time": isDateTime,
+	time: isTime,
+};
+
+/**
+ * Reject a limit the comparator could not read, before any request is sent: a typo
+ * like `2026-01-01T00:00:00+0000` would otherwise compare as equal to everything and
+ * silently disable the constraint. Objects are left alone because `$data` limits are
+ * resolved per instance.
+ */
+function assertFormatLimits(node: unknown) {
+	if (node === null || typeof node !== "object") return;
+	if (Array.isArray(node)) {
+		for (const item of node) assertFormatLimits(item);
+		return;
+	}
+	const schema = node as Record<string, unknown>;
+	const validate =
+		typeof schema.format === "string"
+			? strictValidators[schema.format]
+			: undefined;
+	if (validate !== undefined) {
+		for (const keyword of formatLimitKeywords) {
+			const limit = schema[keyword];
+			if (limit === undefined || (typeof limit === "object" && limit !== null))
+				continue;
+			if (typeof limit !== "string" || !validate(limit))
+				throw new Error(
+					`${keyword} ${JSON.stringify(limit)} is not a valid ${schema.format}`,
+				);
+		}
+	}
+	for (const [key, value] of Object.entries(schema))
+		if (
+			key !== "const" &&
+			key !== "enum" &&
+			key !== "default" &&
+			key !== "examples"
+		)
+			assertFormatLimits(value);
 }
 
 export function compileOutputSchema(
@@ -445,6 +510,7 @@ export function compileOutputSchema(
 	registerStrictFormat(validator, "date-time", isDateTime, compareInstants);
 	registerStrictFormat(validator, "time", isTime, compareInstants);
 	validator.addFormat("uuid", uuidPattern);
+	assertFormatLimits(schema);
 	return validator.compile(schema);
 }
 

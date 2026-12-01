@@ -23,6 +23,18 @@ const boundedSchema = {
 	required: ["at"],
 	additionalProperties: false,
 };
+const midnightSchema = {
+	type: "object",
+	properties: {
+		at: {
+			type: "string",
+			format: "date-time",
+			formatMinimum: "2017-01-01T00:00:00Z",
+		},
+	},
+	required: ["at"],
+	additionalProperties: false,
+};
 const uuidSchema = {
 	$schema: "https://json-schema.org/draft/2020-12/schema",
 	type: "object",
@@ -81,6 +93,12 @@ test("submissions that violate a string format fail the turn instead of passing 
 			"a value before the minimum",
 			boundedSchema,
 			{ at: "2025-12-31T23:59:59Z" },
+		],
+		// 23:59:60 is one second before midnight, so it is below that minimum.
+		[
+			"a leap second below midnight",
+			midnightSchema,
+			{ at: "2016-12-31T23:59:60Z" },
 		],
 		[
 			"a UUID URN",

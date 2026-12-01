@@ -690,10 +690,11 @@ test("date-time bounds compare exactly, including epoch zero and sub-millisecond
 
 test("the applicable JSON Schema test-suite format cases hold", () => {
 	// Cases from the official suite (validation/tests/format-date-time.json,
-	// format-time.json, format-uuid.json) restricted to the assertion-mode groups for
-	// the drafts this package targets. The suite's annotation-only groups expect
-	// formats to accept anything (this validator asserts them), and its
-	// `compatibility` groups cover later drafts (RFC 9557 suffixes, hh:mm:ss times).
+	// format-time.json, format-uuid.json). Included groups are the assertion-mode ones
+	// for the drafts this package targets: unversioned date-time, draft-07-and-later
+	// time, and 2019-09-and-later uuid. The annotation-only groups expect formats to
+	// accept anything (this validator asserts them); the `=3`, `9999` and RFC 9557
+	// groups describe later drafts.
 	const cases: [string, string, boolean][] = [
 		["date-time", "1963-06-19T08:30:06.283185Z", true],
 		["date-time", "1963-06-19T08:30:06Z", true],
@@ -736,14 +737,84 @@ test("the applicable JSON Schema test-suite format cases hold", () => {
 		["date-time", "1985-04-12T23:20:50,5Z", false],
 		["date-time", " 1985-04-12T23:20:50Z", false],
 		["date-time", "1985-04-12T23:20:50Z ", false],
+		["time", "08:30:06Z", true],
+		["time", "008:030:006Z", false],
+		["time", "8:3:6Z", false],
+		["time", "8:0030:6Z", false],
+		["time", "23:20:50.52Z", true],
+		["time", "08:30:06.283185Z", true],
+		["time", "08:30:06+00:20", true],
+		["time", "08:30:06-08:00", true],
+		["time", "12:34:56-00:00", true],
+		["time", "08:30:06-8:000", false],
+		["time", "08:30:06z", true],
+		["time", "24:00:00Z", false],
+		["time", "00:60:00Z", false],
+		["time", "00:00:61Z", false],
+		["time", "01:02:03+24:00", false],
+		["time", "01:02:03+00:60", false],
+		["time", "01:02:03Z+00:30", false],
+		["time", "08:30:06 PST", false],
+		["time", "01:01:01,1111", false],
+		["time", "12:00:00", false],
+		["time", "12:00:00.52", false],
+		["time", "1২:00:00Z", false],
+		["time", "08:30:06#00:20", false],
+		["time", "ab:cd:ef", false],
+		["time", "2020-11-28T23:55:45Z", false],
+		["time", "08:30:06+0130", false],
+		["time", "08:30:06+01", false],
+		["time", "08:30:06Z\n", false],
+		["time", "24:59:00+01:00", false],
+		["time", "23:60:00+00:01", false],
+		["time", "00:59:59.999999999999999Z", true],
+		["time", "08:30:06.Z", false],
+		["time", "12:00Z", false],
+		["time", "08:30:06,5Z", false],
+		["time", " 08:30:06Z", false],
+		["time", "08:30:06Z ", false],
+		["uuid", "2EB8AA08-AA98-11EA-B4AA-73B441D16380", true],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380", true],
+		["uuid", "2eb8aa08-AA98-11ea-B4Aa-73B441D16380", true],
+		["uuid", "00000000-0000-0000-0000-000000000000", true],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d1638", false],
+		["uuid", "2eb8aa08-aa98-11ea-73b441d16380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4ga-73b441d16380", false],
+		["uuid", "2eb8aa08aa9811eab4aa73b441d16380", false],
+		["uuid", "2eb8aa08aa98-11ea-b4aa73b441d16380", false],
+		["uuid", "2eb8-aa08-aa98-11ea-b4aa73b44-1d16380", false],
+		["uuid", "2eb8aa08aa9811eab4aa73b441d16380----", false],
+		["uuid", "2eb8aa0-8aa98-11e-ab4aa7-3b441d16380", false],
+		["uuid", "98d80576-482e-427f-8434-7f86890ab222", true],
+		["uuid", "99c17cbb-656f-564a-940f-1a4568f03487", true],
+		["uuid", "99c17cbb-656f-664a-940f-1a4568f03487", true],
+		["uuid", "99c17cbb-656f-f64a-940f-1a4568f03487", true],
+		["uuid", "urn:uuid:2eb8aa08-aa98-11ea-b4aa-73b441d16380", false],
+		["uuid", "{2eb8aa08-aa98-11ea-b4aa-73b441d16380}", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380-", false],
+		["uuid", "২eb8aa08-aa98-11ea-b4aa-73b441d16380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d1_380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380\n", false],
+		["uuid", "2eb8aa08-aa98-11ea-f4aa-73b441d16380", true],
 	];
+	const expected: Record<string, number> = {
+		"date-time": 41,
+		time: 36,
+		uuid: 23,
+	};
 	for (const format of ["date-time", "time", "uuid"]) {
+		const matching = cases.filter((c) => c[0] === format);
+		// A filter that silently matches nothing would leave this loop untested.
+		expect({ format, count: matching.length }).toEqual({
+			format,
+			count: expected[format],
+		});
 		const validate = compileOutputSchema({
 			type: "object",
 			properties: { v: { type: "string", format } },
 			required: ["v"],
 		});
-		for (const [name, value, valid] of cases.filter((c) => c[0] === format))
+		for (const [name, value, valid] of matching)
 			expect({ name, value, valid, actual: validate({ v: value }) }).toEqual({
 				name,
 				value,
@@ -751,4 +822,72 @@ test("the applicable JSON Schema test-suite format cases hold", () => {
 				actual: valid,
 			});
 	}
+	expect(cases).toHaveLength(100);
+});
+
+test("a leap second orders strictly between the preceding second and midnight", () => {
+	const observe = (schema: Record<string, unknown>, at: string) => {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", { at }),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		return turn.accept(end())[0];
+	};
+	const bounded = (extra: Record<string, unknown>) => ({
+		type: "object",
+		properties: { at: { type: "string", format: "date-time", ...extra } },
+		required: ["at"],
+		additionalProperties: false,
+	});
+	for (const [extra, at, valid] of [
+		// 23:59:60 is one second before midnight, not the same instant.
+		[{ formatMinimum: "2017-01-01T00:00:00Z" }, "2016-12-31T23:59:60Z", false],
+		[{ formatMinimum: "2017-01-01T00:00:00Z" }, "2017-01-01T00:00:00Z", true],
+		[
+			{ formatExclusiveMinimum: "2016-12-31T23:59:60Z" },
+			"2017-01-01T00:00:00Z",
+			true,
+		],
+		[
+			{ formatExclusiveMinimum: "2016-12-31T23:59:60Z" },
+			"2016-12-31T23:59:60.5Z",
+			true,
+		],
+		// A leap second's own fraction still orders.
+		[
+			{ formatMinimum: "2016-12-31T23:59:60.5Z" },
+			"2016-12-31T23:59:60.4Z",
+			false,
+		],
+		[
+			{ formatMinimum: "2016-12-31T23:59:60.5Z" },
+			"2016-12-31T23:59:60.51Z",
+			true,
+		],
+	] as const)
+		expect(observe(bounded(extra), at)).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+});
+
+test("a malformed limit refuses the schema instead of disabling the constraint", () => {
+	const schema = (format: string, keyword: string, limit: string) => ({
+		type: "object",
+		properties: { at: { type: "string", format, [keyword]: limit } },
+		required: ["at"],
+	});
+	for (const [format, keyword, limit] of [
+		["date-time", "formatMinimum", "2026-01-01T00:00:00+0000"],
+		["date-time", "formatMaximum", "2026-01-01 00:00:00Z"],
+		["date-time", "formatExclusiveMinimum", "2026-13-01T00:00:00Z"],
+		["time", "formatMinimum", "25:00:00Z"],
+	] as const)
+		expect(() => compileOutputSchema(schema(format, keyword, limit))).toThrow(
+			new RegExp(`${keyword} .* is not a valid ${format}`, "u"),
+		);
 });
