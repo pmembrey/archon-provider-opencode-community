@@ -25,6 +25,7 @@ import {
 import Ajv, { type ValidateFunction } from "ajv";
 import Ajv2019 from "ajv/dist/2019.js";
 import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { STRUCTURED_TOOL } from "./constants";
 
 type Usage = Pick<ResultChunk, "tokens" | "tokensUnknown" | "cost">;
@@ -167,11 +168,16 @@ export function compileOutputSchema(
 			: dialect === "https://json-schema.org/draft/2019-09/schema"
 				? Ajv2019
 				: Ajv;
-	return new SchemaValidator({
+	const validator = new SchemaValidator({
 		strictTypes: false,
 		strictTuples: false,
 		logger: false,
-	}).compile(schema);
+	});
+	// Archon schemas constrain strings with `format`; without ajv-formats the strict
+	// validator cannot compile them at all ("unknown format"). Unknown formats still
+	// fail compilation on purpose: a schema this process cannot enforce must not run.
+	addFormats(validator);
+	return validator.compile(schema);
 }
 
 type Tool = {

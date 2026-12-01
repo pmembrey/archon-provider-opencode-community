@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import type { SessionEventDurable, V2Event } from "@opencode/client";
-import { aggregateUsage, failureFromError, ObservedTurn } from "../src/events";
+import {
+	aggregateUsage,
+	compileOutputSchema,
+	failureFromError,
+	ObservedTurn,
+} from "../src/events";
 
 let seq = 0;
 function event<T extends SessionEventDurable["type"]>(
@@ -445,4 +450,53 @@ test("HTTP throttling refines transport failures while provider quota remains di
 		failureFromError({ type: "provider.quota", status: 429, message: "Quota" })
 			.class,
 	).toBe("quota_exhausted");
+});
+
+test("string formats are validated instead of failing compilation", () => {
+	const schema = {
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+		additionalProperties: false,
+	};
+	for (const [input, valid] of [
+		[{ at: "2026-12-01T15:00:00Z" }, true],
+		[{ at: "2026-12-01" }, false],
+		[{ at: "not-a-date" }, false],
+	] as const) {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", input),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		const [result] = turn.accept(end());
+		expect(result).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at: "2026-12-01T15:00:00Z" } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	}
+});
+
+test("formats compile under the draft 2020-12 dialect", () => {
+	const validate = compileOutputSchema({
+		$schema: "https://json-schema.org/draft/2020-12/schema",
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+	});
+	expect(validate({ at: "2026-12-01T15:00:00Z" })).toBe(true);
+	expect(validate({ at: "2026-12-01" })).toBe(false);
+});
+
+test("a format this process cannot enforce refuses the schema", () => {
+	expect(() =>
+		compileOutputSchema({
+			type: "object",
+			properties: { at: { type: "string", format: "made-up" } },
+			required: ["at"],
+		}),
+	).toThrow(/unknown format/u);
 });
