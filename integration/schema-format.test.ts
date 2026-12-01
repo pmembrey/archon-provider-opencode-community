@@ -11,6 +11,13 @@ const schema = {
 	additionalProperties: false,
 };
 const at = "2026-12-01T15:00:00Z";
+const uuidSchema = {
+	$schema: "https://json-schema.org/draft/2020-12/schema",
+	type: "object",
+	properties: { id: { type: "string", format: "uuid" } },
+	required: ["id"],
+	additionalProperties: false,
+};
 
 test("a schema using a string format reaches the endpoint and validates", async () => {
 	let requests = 0;
@@ -43,30 +50,44 @@ test("a schema using a string format reaches the endpoint and validates", async 
 	);
 }, 30000);
 
-test("a submission that violates the format fails the turn instead of passing through", async () => {
-	let requests = 0;
-	await withFixture(
-		(req) => {
-			requests++;
-			if (requests === 1)
-				return callTool(req, STRUCTURED_TOOL, { at: "not-a-date" });
-			return answer(req, "done");
-		},
-		async (f) => {
-			const { client } = await f.connect();
-			const chunks = await Array.fromAsync(
-				client.sendQuery("Submit the timestamp.", f.cwd, undefined, {
-					model: "fixture/org/model",
-					outputFormat: { type: "json_schema", schema },
-				}),
-			);
-			expect(chunks.at(-2)).toMatchObject({
-				type: "result",
-				isError: true,
-				failure: { class: "schema_unmet" },
-				errors: [expect.stringContaining("did not match the requested schema")],
-			});
-			expect(chunks.at(-2)).not.toHaveProperty("structuredOutput");
-		},
-	);
+test("submissions that violate a string format fail the turn instead of passing through", async () => {
+	// Values a model plausibly produces that the strict formats forbid: RFC 3339 §5.6
+	// requires the colon in an offset, and JSON Schema 2020-12 §7.3.5 defines `uuid` as
+	// a bare UUID rather than a URN.
+	const cases = [
+		["a date-only value", schema, { at: "2026-12-01" }],
+		["an offset without minutes", schema, { at: "2026-12-01T15:00:00+08" }],
+		["a compact offset", schema, { at: "2026-12-01T15:00:00+0800" }],
+		[
+			"a UUID URN",
+			uuidSchema,
+			{ id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000" },
+		],
+	] as const;
+	for (const [label, outputSchema, input] of cases) {
+		await withFixture(
+			(req) =>
+				req.messages.some((m) => m.role === "tool")
+					? answer(req, "done")
+					: callTool(req, STRUCTURED_TOOL, input),
+			async (f) => {
+				const { client } = await f.connect();
+				const chunks = await Array.fromAsync(
+					client.sendQuery("Submit the value.", f.cwd, undefined, {
+						model: "fixture/org/model",
+						outputFormat: { type: "json_schema", schema: outputSchema },
+					}),
+				);
+				const result = chunks.at(-2);
+				expect({ label, result }).toMatchObject({
+					result: {
+						type: "result",
+						isError: true,
+						failure: { class: "schema_unmet" },
+					},
+				});
+				expect(result).not.toHaveProperty("structuredOutput");
+			},
+		);
+	}
 }, 30000);

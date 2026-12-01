@@ -156,6 +156,64 @@ export function failureFromError(error: unknown): ProviderFailure {
 	return failure;
 }
 
+const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function isLeapYear(year: number) {
+	return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+/** RFC 3339 §5.6 `full-date`: four digits, and a day that exists in that month. */
+function validDate(year: string, month: string, day: string) {
+	const index = Number(month) - 1;
+	const last = daysInMonth[index];
+	if (Number(day) < 1 || last === undefined) return false;
+	return Number(day) <= (index === 1 && isLeapYear(Number(year)) ? 29 : last);
+}
+
+/** RFC 3339 §5.6 `time`: `HH:MM:SS[.fff]` plus `Z` or a `±HH:MM` offset. */
+function validTime(
+	hour: string,
+	minute: string,
+	second: string,
+	offsetHour?: string,
+	offsetMinute?: string,
+) {
+	const h = Number(hour);
+	const m = Number(minute);
+	const s = Number(second);
+	const leapSecond = s === 60 && h === 23 && m === 59;
+	if (m > 59 || (s > 59 && !leapSecond)) return false;
+	if (offsetHour === undefined) return true;
+	return Number(offsetHour) <= 23 && Number(offsetMinute ?? "0") <= 59;
+}
+
+const dateTimePattern =
+	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+const timePattern =
+	/^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+
+function isDateTime(value: string) {
+	const match = dateTimePattern.exec(value);
+	return (
+		match !== null &&
+		validDate(match[1], match[2], match[3]) &&
+		validTime(match[4], match[5], match[6], match[7], match[8])
+	);
+}
+
+function isTime(value: string) {
+	const match = timePattern.exec(value);
+	return (
+		match !== null &&
+		validTime(match[1], match[2], match[3], match[4], match[5])
+	);
+}
+
+// JSON Schema §7.3.5 (2020-12) and draft-07 define `uuid` as a bare UUID; the URN
+// form is a different identifier and is not this format.
+const uuidPattern =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function compileOutputSchema(
 	schema: Record<string, unknown>,
 ): ValidateFunction {
@@ -177,6 +235,13 @@ export function compileOutputSchema(
 	// validator cannot compile them at all ("unknown format"). Unknown formats still
 	// fail compilation on purpose: a schema this process cannot enforce must not run.
 	addFormats(validator);
+	// ajv-formats' own definitions are looser than the specs these schemas name:
+	// its `date-time` accepts an offset without the colon (`+08`, `+0800`) and its
+	// `uuid` accepts a `urn:uuid:` prefix. RFC 3339 §5.6 and JSON Schema §7.3.5
+	// require the strict forms, so both are replaced here.
+	validator.addFormat("date-time", { type: "string", validate: isDateTime });
+	validator.addFormat("time", { type: "string", validate: isTime });
+	validator.addFormat("uuid", uuidPattern);
 	return validator.compile(schema);
 }
 

@@ -500,3 +500,74 @@ test("a format this process cannot enforce refuses the schema", () => {
 		}),
 	).toThrow(/unknown format/u);
 });
+
+test("near-miss values that the strict formats forbid fail the turn", () => {
+	const observe = (
+		schema: Record<string, unknown>,
+		input: Record<string, unknown>,
+	) => {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", input),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		return turn.accept(end())[0];
+	};
+	const dateTime = {
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+		additionalProperties: false,
+	};
+	for (const [at, valid] of [
+		["2026-12-01T15:00:00+08:00", true],
+		["2028-02-29T15:00:00Z", true],
+		["2026-12-01T23:59:60Z", true],
+		// Calendar validity stays part of the format: 2026 is not a leap year.
+		["2026-02-29T15:00:00Z", false],
+		// RFC 3339 §5.6 requires the colon; a bare hour or compact offset is not a time.
+		["2026-12-01T15:00:00+08", false],
+		["2026-12-01T15:00:00+0800", false],
+		["2026-12-01T15:00:00+24:00", false],
+	])
+		expect(observe(dateTime, { at })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	const time = {
+		type: "object",
+		properties: { t: { type: "string", format: "time" } },
+		required: ["t"],
+		additionalProperties: false,
+	};
+	for (const [t, valid] of [
+		["15:00:00+08:00", true],
+		["15:00:00+0800", false],
+	])
+		expect(observe(time, { t })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { t } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	// JSON Schema 2020-12 §7.3.5 defines `uuid` as a bare UUID, not a URN.
+	const uuid = {
+		$schema: "https://json-schema.org/draft/2020-12/schema",
+		type: "object",
+		properties: { id: { type: "string", format: "uuid" } },
+		required: ["id"],
+		additionalProperties: false,
+	};
+	for (const [id, valid] of [
+		["123e4567-e89b-12d3-a456-426614174000", true],
+		["123E4567-E89B-12D3-A456-426614174000", true],
+		["urn:uuid:123e4567-e89b-12d3-a456-426614174000", false],
+	])
+		expect(observe(uuid, { id })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { id } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+});
