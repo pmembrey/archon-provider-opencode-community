@@ -156,10 +156,6 @@ export function failureFromError(error: unknown): ProviderFailure {
 	return failure;
 }
 
-type FormatEntry = {
-	compare?: (left: string, right: string) => number;
-};
-
 const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 function isLeapYear(year: number) {
@@ -175,57 +171,104 @@ function validDate(year: string, month: string, day: string) {
 }
 
 /**
- * A leap second is only valid where it falls at 23:59:60 UTC (RFC 3339 §5.7), so the
- * local clock has to be shifted by the stated offset before deciding.
+ * Leap seconds the IERS has announced, by the UTC date they end (the last was
+ * 2016-12-31). RFC 3339 §5.7 allows a leap second only where one actually occurs, and
+ * a new insertion has to be added here.
  */
-function leapSecondAtUtc(
+const leapSecondDates = new Set([
+	"1972-06-30",
+	"1972-12-31",
+	"1973-12-31",
+	"1974-12-31",
+	"1975-12-31",
+	"1976-12-31",
+	"1977-12-31",
+	"1978-12-31",
+	"1979-12-31",
+	"1981-06-30",
+	"1982-06-30",
+	"1983-06-30",
+	"1985-06-30",
+	"1987-12-31",
+	"1989-12-31",
+	"1990-12-31",
+	"1992-06-30",
+	"1993-06-30",
+	"1994-06-30",
+	"1995-12-31",
+	"1997-06-30",
+	"1998-12-31",
+	"2005-12-31",
+	"2008-12-31",
+	"2012-06-30",
+	"2015-06-30",
+	"2016-12-31",
+]);
+
+function utcDay(date: Date) {
+	return [
+		String(date.getUTCFullYear()).padStart(4, "0"),
+		String(date.getUTCMonth() + 1).padStart(2, "0"),
+		String(date.getUTCDate()).padStart(2, "0"),
+	].join("-");
+}
+
+/** Whole UTC seconds of a stated wall clock, with the offset applied. */
+function utcSeconds(
+	year: string,
+	month: string,
+	day: string,
 	hour: string,
 	minute: string,
+	second: number,
 	sign: string | undefined,
 	offsetHour: string | undefined,
 	offsetMinute: string | undefined,
 ) {
+	const date = new Date(0);
+	date.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+	date.setUTCHours(Number(hour), Number(minute), second, 0);
 	const offset =
 		(sign === "-" ? -1 : 1) *
 		(Number(offsetHour ?? "0") * 60 + Number(offsetMinute ?? "0"));
-	const utc =
-		(((Number(hour) * 60 + Number(minute) - offset) % 1440) + 1440) % 1440;
-	return utc === 23 * 60 + 59;
+	return date.getTime() / 1000 - offset * 60;
 }
 
-/**
- * RFC 3339 §5.6 `time`: `HH:MM:SS[.fff]` with a `Z` or `±HH:MM` offset. `time` has no
- * date to anchor a leap second, so it is rejected there; `date-time` accepts one only
- * where it lands on 23:59:60 UTC.
- */
-function validTime(
+/** A leap second is valid only at 23:59:60 UTC on a date the IERS announced (§5.7). */
+function leapSecondValid(
+	year: string,
+	month: string,
+	day: string,
 	hour: string,
 	minute: string,
-	second: string,
 	sign: string | undefined,
 	offsetHour: string | undefined,
 	offsetMinute: string | undefined,
-	allowLeapSecond: boolean,
 ) {
-	if (Number(hour) > 23 || Number(minute) > 59) return false;
-	if (
-		offsetHour !== undefined &&
-		(Number(offsetHour) > 23 || Number(offsetMinute ?? "0") > 59)
-	)
-		return false;
-	if (Number(second) > 59)
-		return (
-			allowLeapSecond &&
-			second === "60" &&
-			leapSecondAtUtc(hour, minute, sign, offsetHour, offsetMinute)
-		);
-	return true;
+	const before = new Date(
+		utcSeconds(
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			59,
+			sign,
+			offsetHour,
+			offsetMinute,
+		) * 1000,
+	);
+	return (
+		before.getUTCHours() === 23 &&
+		before.getUTCMinutes() === 59 &&
+		leapSecondDates.has(utcDay(before))
+	);
 }
 
 const dateTimePattern =
-	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 const timePattern =
-	/^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+	/^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 
 function isDateTime(value: string) {
 	const match = dateTimePattern.exec(value);
@@ -238,21 +281,116 @@ function isDateTime(value: string) {
 		hour,
 		minute,
 		second,
+		,
 		sign,
 		offsetHour,
 		offsetMinute,
 	] = match;
+	if (!validDate(year, month, day)) return false;
+	if (Number(hour) > 23 || Number(minute) > 59) return false;
+	if (
+		offsetHour !== undefined &&
+		(Number(offsetHour) > 23 || Number(offsetMinute) > 59)
+	)
+		return false;
+	if (Number(second) <= 59) return true;
 	return (
-		validDate(year, month, day) &&
-		validTime(hour, minute, second, sign, offsetHour, offsetMinute, true)
+		second === "60" &&
+		leapSecondValid(
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			sign,
+			offsetHour,
+			offsetMinute,
+		)
 	);
 }
 
+/** A `time` has no date to anchor a leap second, so it cannot carry one. */
 function isTime(value: string) {
 	const match = timePattern.exec(value);
 	if (match === null) return false;
-	const [, hour, minute, second, sign, offsetHour, offsetMinute] = match;
-	return validTime(hour, minute, second, sign, offsetHour, offsetMinute, false);
+	const [, hour, minute, second, , , offsetHour, offsetMinute] = match;
+	if (Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59)
+		return false;
+	return (
+		offsetHour === undefined ||
+		(Number(offsetHour) <= 23 && Number(offsetMinute) <= 59)
+	);
+}
+
+/**
+ * An exact instant: whole UTC seconds plus the fraction as written. `Date` keeps only
+ * milliseconds and its zero value is falsy, which is why the library's comparator
+ * misses sub-millisecond bounds and treats 1970-01-01T00:00:00Z as absent.
+ */
+function instantOf(
+	value: string,
+): { seconds: number; fraction: string } | undefined {
+	const dateTime = dateTimePattern.exec(value);
+	if (dateTime !== null) {
+		const [
+			,
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			second,
+			fraction,
+			sign,
+			offsetHour,
+			offsetMinute,
+		] = dateTime;
+		return {
+			seconds:
+				utcSeconds(
+					year,
+					month,
+					day,
+					hour,
+					minute,
+					Math.min(Number(second), 59),
+					sign,
+					offsetHour,
+					offsetMinute,
+				) + (second === "60" ? 1 : 0),
+			fraction: fraction ?? "",
+		};
+	}
+	const time = timePattern.exec(value);
+	if (time !== null) {
+		const [, hour, minute, second, fraction, sign, offsetHour, offsetMinute] =
+			time;
+		const offset =
+			(sign === "-" ? -1 : 1) *
+			(Number(offsetHour ?? "0") * 60 + Number(offsetMinute ?? "0"));
+		return {
+			seconds:
+				Number(hour) * 3600 +
+				Number(minute) * 60 +
+				Number(second) -
+				offset * 60,
+			fraction: fraction ?? "",
+		};
+	}
+	return undefined;
+}
+
+/** Order two validated date-time or time strings exactly, at their written precision. */
+function compareInstants(left: string, right: string) {
+	const a = instantOf(left);
+	const b = instantOf(right);
+	if (a === undefined || b === undefined) return 0;
+	if (a.seconds !== b.seconds) return a.seconds < b.seconds ? -1 : 1;
+	const width = Math.max(a.fraction.length, b.fraction.length);
+	const x = a.fraction.padEnd(width, "0");
+	const y = b.fraction.padEnd(width, "0");
+	if (x === y) return 0;
+	return x < y ? -1 : 1;
 }
 
 // JSON Schema §7.3.5 (2020-12) and draft-07 define `uuid` as a bare UUID; the URN
@@ -261,25 +399,19 @@ const uuidPattern =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Replace a library format's validator while keeping its comparator.
- *
- * Ajv's `formatMinimum`/`formatMaximum` call the format's `compare`, so a format
- * replaced by a validator alone breaks those keywords. The companion validators are
- * not reused: ajv-formats accepts hour 24 and minute 60 and rejects second fractions
- * longer than nine digits, which RFC 3339 leaves open.
+ * Register a format this package validates itself, including its comparator so Ajv's
+ * `formatMinimum`/`formatMaximum`/`formatExclusive*` keywords order values exactly.
  */
 function registerStrictFormat(
 	validator: InstanceType<typeof Ajv>,
 	name: string,
 	validate: (value: string) => boolean,
+	compare: (left: string, right: string) => number,
 ) {
-	const compare = (
-		validator.formats as Record<string, FormatEntry | undefined>
-	)[name]?.compare;
 	const format: FormatDefinition<string> = {
 		type: "string",
 		validate,
-		...(compare === undefined ? {} : { compare }),
+		compare,
 	};
 	validator.addFormat(name, format);
 }
@@ -310,8 +442,8 @@ export function compileOutputSchema(
 	// `±hh:mm`, and its `uuid` accepts a `urn:uuid:` prefix where JSON Schema §7.3.5
 	// defines a bare UUID. Dates and times are validated here; only the comparator is
 	// taken from the library so `formatMinimum`/`formatMaximum` keep working.
-	registerStrictFormat(validator, "date-time", isDateTime);
-	registerStrictFormat(validator, "time", isTime);
+	registerStrictFormat(validator, "date-time", isDateTime, compareInstants);
+	registerStrictFormat(validator, "time", isTime, compareInstants);
 	validator.addFormat("uuid", uuidPattern);
 	return validator.compile(schema);
 }

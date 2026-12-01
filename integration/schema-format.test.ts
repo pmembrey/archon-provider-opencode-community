@@ -11,6 +11,18 @@ const schema = {
 	additionalProperties: false,
 };
 const at = "2026-12-01T15:00:00Z";
+const boundedSchema = {
+	type: "object",
+	properties: {
+		at: {
+			type: "string",
+			format: "date-time",
+			formatMinimum: "2026-01-01T00:00:00Z",
+		},
+	},
+	required: ["at"],
+	additionalProperties: false,
+};
 const uuidSchema = {
 	$schema: "https://json-schema.org/draft/2020-12/schema",
 	type: "object",
@@ -60,6 +72,16 @@ test("submissions that violate a string format fail the turn instead of passing 
 		["a compact offset", schema, { at: "2026-12-01T15:00:00+0800" }],
 		["an hour of 24", schema, { at: "2026-12-01T24:00:00Z" }],
 		["a leap second off UTC", schema, { at: "1990-12-31T23:59:60-08:00" }],
+		[
+			"a leap second on a day without one",
+			schema,
+			{ at: "2024-02-15T23:59:60Z" },
+		],
+		[
+			"a value before the minimum",
+			boundedSchema,
+			{ at: "2025-12-31T23:59:59Z" },
+		],
 		[
 			"a UUID URN",
 			uuidSchema,

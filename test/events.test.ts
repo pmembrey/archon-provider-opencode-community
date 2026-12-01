@@ -524,11 +524,15 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 	for (const [at, valid] of [
 		["2026-12-01T15:00:00+08:00", true],
 		["2028-02-29T15:00:00Z", true],
-		// RFC 3339 §5.7: a leap second is valid where it falls at 23:59:60 UTC, so a
-		// minus offset has to be applied before the clock is compared.
+		// RFC 3339 §5.7: a leap second is valid only where it falls at 23:59:60 UTC on a
+		// date the IERS announced, so the offset has to be applied before deciding.
 		["1998-12-31T23:59:60Z", true],
 		["1990-12-31T15:59:60-08:00", true],
+		// 07:59:60+08:00 on the 1st is 23:59:60 UTC on the 31st.
+		["1991-01-01T07:59:60+08:00", true],
 		["1990-12-31T23:59:60-08:00", false],
+		["2024-02-15T23:59:60Z", false],
+		["2017-01-01T23:59:60Z", false],
 		["2026-12-01T23:58:60Z", false],
 		["2026-12-01T23:59:61Z", false],
 		// Second fractions are open-ended in RFC 3339.
@@ -590,26 +594,8 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 		);
 });
 
-test("date-time comparisons keep working for formatMinimum and formatMaximum", () => {
-	const schema = {
-		type: "object",
-		properties: {
-			at: {
-				type: "string",
-				format: "date-time",
-				formatMinimum: "2026-01-01T00:00:00Z",
-				formatMaximum: "2026-12-31T23:59:59Z",
-			},
-		},
-		required: ["at"],
-		additionalProperties: false,
-	};
-	for (const [at, valid] of [
-		["2026-06-01T00:00:00Z", true],
-		["2026-01-01T00:00:00Z", true],
-		["2025-12-31T23:59:59Z", false],
-		["2027-01-01T00:00:00Z", false],
-	]) {
+test("date-time bounds compare exactly, including epoch zero and sub-millisecond precision", () => {
+	const observe = (schema: Record<string, unknown>, at: string) => {
 		const turn = begin(schema);
 		for (const e of [
 			inputStart("out", "archon_submit_result"),
@@ -617,12 +603,89 @@ test("date-time comparisons keep working for formatMinimum and formatMaximum", (
 			success("out", "recorded"),
 		])
 			turn.accept(e);
-		expect(turn.accept(end())[0]).toMatchObject(
+		return turn.accept(end())[0];
+	};
+	const bounded = (extra: Record<string, unknown>) => ({
+		type: "object",
+		properties: { at: { type: "string", format: "date-time", ...extra } },
+		required: ["at"],
+		additionalProperties: false,
+	});
+	for (const [extra, at, valid] of [
+		// Epoch zero is a real instant, not a missing comparison.
+		[{ formatMinimum: "1970-01-01T00:00:00Z" }, "1969-12-31T23:59:59Z", false],
+		[{ formatMinimum: "1970-01-01T00:00:00Z" }, "1970-01-01T00:00:00Z", true],
+		// Date truncates to milliseconds; the comparison must not.
+		[
+			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
+			"1970-01-01T00:00:00.000001Z",
+			false,
+		],
+		[
+			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
+			"1970-01-01T00:00:00.000002Z",
+			true,
+		],
+		[
+			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
+			"1970-01-01T00:00:00.0000021Z",
+			true,
+		],
+		// Offsets compare as instants, not as strings.
+		[
+			{ formatMinimum: "2026-01-01T00:00:00Z" },
+			"2026-01-01T08:00:00+08:00",
+			true,
+		],
+		[
+			{ formatMinimum: "2026-01-01T00:00:00Z" },
+			"2026-01-01T07:59:59+08:00",
+			false,
+		],
+		[
+			{
+				formatMinimum: "2026-01-01T00:00:00Z",
+				formatMaximum: "2026-12-31T23:59:59Z",
+			},
+			"2026-06-01T00:00:00Z",
+			true,
+		],
+		[
+			{
+				formatMinimum: "2026-01-01T00:00:00Z",
+				formatMaximum: "2026-12-31T23:59:59Z",
+			},
+			"2027-01-01T00:00:00Z",
+			false,
+		],
+		[{ formatMaximum: "2026-12-31T23:59:59Z" }, "2027-01-01T00:00:00Z", false],
+	] as const)
+		expect(observe(bounded(extra), at)).toMatchObject(
 			valid
 				? { type: "result", structuredOutput: { at } }
 				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
 		);
-	}
+	// The comparator also serves `time` bounds.
+	const timeSchema = {
+		type: "object",
+		properties: {
+			t: { type: "string", format: "time", formatMinimum: "12:00:00Z" },
+		},
+		required: ["t"],
+		additionalProperties: false,
+	};
+	const timeTurn = begin(timeSchema);
+	for (const e of [
+		inputStart("out", "archon_submit_result"),
+		called("out", { t: "11:59:59Z" }),
+		success("out", "recorded"),
+	])
+		timeTurn.accept(e);
+	expect(timeTurn.accept(end())[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: { class: "schema_unmet" },
+	});
 });
 
 test("the applicable JSON Schema test-suite format cases hold", () => {
