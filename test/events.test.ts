@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import type { SessionEventDurable, V2Event } from "@opencode/client";
-import { aggregateUsage, failureFromError, ObservedTurn } from "../src/events";
+import {
+	aggregateUsage,
+	compileOutputSchema,
+	failureFromError,
+	ObservedTurn,
+} from "../src/events";
 
 let seq = 0;
 function event<T extends SessionEventDurable["type"]>(
@@ -445,4 +450,305 @@ test("HTTP throttling refines transport failures while provider quota remains di
 		failureFromError({ type: "provider.quota", status: 429, message: "Quota" })
 			.class,
 	).toBe("quota_exhausted");
+});
+
+test("string formats are validated instead of failing compilation", () => {
+	const schema = {
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+		additionalProperties: false,
+	};
+	for (const [input, valid] of [
+		[{ at: "2026-12-01T15:00:00Z" }, true],
+		[{ at: "2026-12-01" }, false],
+		[{ at: "not-a-date" }, false],
+	] as const) {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", input),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		const [result] = turn.accept(end());
+		expect(result).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at: "2026-12-01T15:00:00Z" } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	}
+});
+
+test("formats compile under the draft 2020-12 dialect", () => {
+	const validate = compileOutputSchema({
+		$schema: "https://json-schema.org/draft/2020-12/schema",
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+	});
+	expect(validate({ at: "2026-12-01T15:00:00Z" })).toBe(true);
+	expect(validate({ at: "2026-12-01" })).toBe(false);
+});
+
+test("a format this process cannot enforce refuses the schema", () => {
+	expect(() =>
+		compileOutputSchema({
+			type: "object",
+			properties: { at: { type: "string", format: "made-up" } },
+			required: ["at"],
+		}),
+	).toThrow(/unknown format/u);
+});
+
+test("near-miss values that the strict formats forbid fail the turn", () => {
+	const observe = (
+		schema: Record<string, unknown>,
+		input: Record<string, unknown>,
+	) => {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", input),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		return turn.accept(end())[0];
+	};
+	const dateTime = {
+		type: "object",
+		properties: { at: { type: "string", format: "date-time" } },
+		required: ["at"],
+		additionalProperties: false,
+	};
+	for (const [at, valid] of [
+		["2026-12-01T15:00:00+08:00", true],
+		["2028-02-29T15:00:00Z", true],
+		// RFC 3339 §5.7: a leap second is valid only where it falls at 23:59:60 UTC on a
+		// date the IERS announced, so the offset has to be applied before deciding.
+		["1998-12-31T23:59:60Z", true],
+		["1990-12-31T15:59:60-08:00", true],
+		// 07:59:60+08:00 on the 1st is 23:59:60 UTC on the 31st.
+		["1991-01-01T07:59:60+08:00", true],
+		["1990-12-31T23:59:60-08:00", false],
+		["2024-02-15T23:59:60Z", false],
+		["2017-01-01T23:59:60Z", false],
+		["2026-12-01T23:58:60Z", false],
+		["2026-12-01T23:59:61Z", false],
+		// Second fractions are open-ended in RFC 3339.
+		["1985-04-12T00:59:59.999999999999999Z", true],
+		// Calendar validity stays part of the format: 2026 is not a leap year.
+		["2026-02-29T15:00:00Z", false],
+		// Time bounds are part of the grammar, including next to a leap second.
+		["2026-12-01T24:00:00Z", false],
+		["2016-12-31T24:59:60+01:00", false],
+		["1985-04-12T23:60:00+00:01", false],
+		["2026-12-01T15:00:00+24:00", false],
+		// RFC 3339 §5.6 requires the colon; a bare hour or compact offset is not a time.
+		["2026-12-01T15:00:00+08", false],
+		["2026-12-01T15:00:00+0800", false],
+	])
+		expect(observe(dateTime, { at })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	const time = {
+		type: "object",
+		properties: { t: { type: "string", format: "time" } },
+		required: ["t"],
+		additionalProperties: false,
+	};
+	for (const [t, valid] of [
+		["15:00:00+08:00", true],
+		["15:00:00+0800", false],
+		["24:00:00Z", false],
+		["99:00:00Z", false],
+		["23:60:00+00:01", false],
+		// A `time` has no date to anchor a leap second, so it cannot carry one.
+		["23:59:60Z", false],
+		["15:59:60-08:00", false],
+	])
+		expect(observe(time, { t })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { t } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	// JSON Schema 2020-12 §7.3.5 defines `uuid` as a bare UUID, not a URN.
+	const uuid = {
+		$schema: "https://json-schema.org/draft/2020-12/schema",
+		type: "object",
+		properties: { id: { type: "string", format: "uuid" } },
+		required: ["id"],
+		additionalProperties: false,
+	};
+	for (const [id, valid] of [
+		["123e4567-e89b-12d3-a456-426614174000", true],
+		["123E4567-E89B-12D3-A456-426614174000", true],
+		["urn:uuid:123e4567-e89b-12d3-a456-426614174000", false],
+	])
+		expect(observe(uuid, { id })).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { id } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+});
+
+test("the applicable JSON Schema test-suite format cases hold", () => {
+	// Cases from the official suite (validation/tests/format-date-time.json,
+	// format-time.json, format-uuid.json). Included groups are the assertion-mode ones
+	// for the drafts this package targets: unversioned date-time, draft-07-and-later
+	// time, and 2019-09-and-later uuid. The annotation-only groups expect formats to
+	// accept anything (this validator asserts them); the `=3`, `9999` and RFC 9557
+	// groups describe later drafts.
+	const cases: [string, string, boolean][] = [
+		["date-time", "1963-06-19T08:30:06.283185Z", true],
+		["date-time", "1963-06-19T08:30:06Z", true],
+		["date-time", "1937-01-01T12:00:27.87+00:20", true],
+		["date-time", "1990-12-31T15:59:50.123-08:00", true],
+		["date-time", "1998-12-31T23:59:60Z", true],
+		["date-time", "1998-12-31T15:59:60.123-08:00", true],
+		["date-time", "1998-12-31T23:59:61Z", false],
+		["date-time", "1998-12-31T23:58:60Z", false],
+		["date-time", "1998-12-31T22:59:60Z", false],
+		["date-time", "1990-02-31T15:59:59.123-08:00", false],
+		["date-time", "1990-12-31T15:59:59-24:00", false],
+		["date-time", "1963-06-19T08:30:06.28123+01:00Z", false],
+		["date-time", "1990-12-31T24:00:00Z", false],
+		["date-time", "1990-12-31T15:60:00Z", false],
+		["date-time", "1990-12-31T10:00:00+10:60", false],
+		["date-time", "06/19/1963 08:30:06 PST", false],
+		["date-time", "1963-06-19t08:30:06.283185z", true],
+		["date-time", "2013-350T01:01:01", false],
+		["date-time", "1963-6-19T08:30:06.283185Z", false],
+		["date-time", "1963-06-1T08:30:06.283185Z", false],
+		["date-time", "1963-06-1৪T00:00:00Z", false],
+		["date-time", "1963-06-11T0৪:00:00Z", false],
+		["date-time", "+11963-06-19T08:30:06.283185Z", false],
+		["date-time", "1985-04-12T23:20:50+01", false],
+		["date-time", "2016-12-31T24:59:60+01:00", false],
+		["date-time", "1985-04-12T00:59:59.999999999999999Z", true],
+		["date-time", "1985-04-12T23:20:50Z\n", false],
+		["date-time", "1985-04-12T23:20Z", false],
+		["date-time", "1985-04-12T23:20:50Ztail", false],
+		["date-time", "1985-04-12T23:60:00+00:01", false],
+		["date-time", "2021-02-28T00:00:00Z", true],
+		["date-time", "2020-02-30T00:00:00Z", false],
+		["date-time", "2021-02-29T00:00:00Z", false],
+		["date-time", "2020-02-29T00:00:00Z", true],
+		["date-time", "0100-02-29T00:00:00Z", false],
+		["date-time", "0400-02-29T00:00:00Z", true],
+		["date-time", "2100-02-29T00:00:00Z", false],
+		["date-time", "1985-04-12T23:20:50.Z", false],
+		["date-time", "1985-04-12T23:20:50,5Z", false],
+		["date-time", " 1985-04-12T23:20:50Z", false],
+		["date-time", "1985-04-12T23:20:50Z ", false],
+		["time", "08:30:06Z", true],
+		["time", "008:030:006Z", false],
+		["time", "8:3:6Z", false],
+		["time", "8:0030:6Z", false],
+		["time", "23:20:50.52Z", true],
+		["time", "08:30:06.283185Z", true],
+		["time", "08:30:06+00:20", true],
+		["time", "08:30:06-08:00", true],
+		["time", "12:34:56-00:00", true],
+		["time", "08:30:06-8:000", false],
+		["time", "08:30:06z", true],
+		["time", "24:00:00Z", false],
+		["time", "00:60:00Z", false],
+		["time", "00:00:61Z", false],
+		["time", "01:02:03+24:00", false],
+		["time", "01:02:03+00:60", false],
+		["time", "01:02:03Z+00:30", false],
+		["time", "08:30:06 PST", false],
+		["time", "01:01:01,1111", false],
+		["time", "12:00:00", false],
+		["time", "12:00:00.52", false],
+		["time", "1২:00:00Z", false],
+		["time", "08:30:06#00:20", false],
+		["time", "ab:cd:ef", false],
+		["time", "2020-11-28T23:55:45Z", false],
+		["time", "08:30:06+0130", false],
+		["time", "08:30:06+01", false],
+		["time", "08:30:06Z\n", false],
+		["time", "24:59:00+01:00", false],
+		["time", "23:60:00+00:01", false],
+		["time", "00:59:59.999999999999999Z", true],
+		["time", "08:30:06.Z", false],
+		["time", "12:00Z", false],
+		["time", "08:30:06,5Z", false],
+		["time", " 08:30:06Z", false],
+		["time", "08:30:06Z ", false],
+		["uuid", "2EB8AA08-AA98-11EA-B4AA-73B441D16380", true],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380", true],
+		["uuid", "2eb8aa08-AA98-11ea-B4Aa-73B441D16380", true],
+		["uuid", "00000000-0000-0000-0000-000000000000", true],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d1638", false],
+		["uuid", "2eb8aa08-aa98-11ea-73b441d16380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4ga-73b441d16380", false],
+		["uuid", "2eb8aa08aa9811eab4aa73b441d16380", false],
+		["uuid", "2eb8aa08aa98-11ea-b4aa73b441d16380", false],
+		["uuid", "2eb8-aa08-aa98-11ea-b4aa73b44-1d16380", false],
+		["uuid", "2eb8aa08aa9811eab4aa73b441d16380----", false],
+		["uuid", "2eb8aa0-8aa98-11e-ab4aa7-3b441d16380", false],
+		["uuid", "98d80576-482e-427f-8434-7f86890ab222", true],
+		["uuid", "99c17cbb-656f-564a-940f-1a4568f03487", true],
+		["uuid", "99c17cbb-656f-664a-940f-1a4568f03487", true],
+		["uuid", "99c17cbb-656f-f64a-940f-1a4568f03487", true],
+		["uuid", "urn:uuid:2eb8aa08-aa98-11ea-b4aa-73b441d16380", false],
+		["uuid", "{2eb8aa08-aa98-11ea-b4aa-73b441d16380}", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380-", false],
+		["uuid", "২eb8aa08-aa98-11ea-b4aa-73b441d16380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d1_380", false],
+		["uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380\n", false],
+		["uuid", "2eb8aa08-aa98-11ea-f4aa-73b441d16380", true],
+	];
+	const expected: Record<string, number> = {
+		"date-time": 41,
+		time: 36,
+		uuid: 23,
+	};
+	for (const format of ["date-time", "time", "uuid"]) {
+		const matching = cases.filter((c) => c[0] === format);
+		// A filter that silently matches nothing would leave this loop untested.
+		expect({ format, count: matching.length }).toEqual({
+			format,
+			count: expected[format],
+		});
+		const validate = compileOutputSchema({
+			type: "object",
+			properties: { v: { type: "string", format } },
+			required: ["v"],
+		});
+		for (const [name, value, valid] of matching)
+			expect({ name, value, valid, actual: validate({ v: value }) }).toEqual({
+				name,
+				value,
+				valid,
+				actual: valid,
+			});
+	}
+	expect(cases).toHaveLength(100);
+});
+
+test("bound keywords this package does not support fail before inference", () => {
+	for (const keyword of [
+		"formatMinimum",
+		"formatMaximum",
+		"formatExclusiveMinimum",
+		"formatExclusiveMaximum",
+	])
+		expect(() =>
+			compileOutputSchema({
+				type: "object",
+				properties: {
+					at: {
+						type: "string",
+						format: "date-time",
+						[keyword]: "2026-01-01T00:00:00Z",
+					},
+				},
+				required: ["at"],
+			}),
+		).toThrow(new RegExp(`unknown keyword: "${keyword}"`, "u"));
 });

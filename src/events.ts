@@ -22,9 +22,10 @@ import {
 	isProviderRequestError,
 	isUnsupportedModelError,
 } from "@opencode/client";
-import Ajv, { type ValidateFunction } from "ajv";
+import Ajv, { type FormatDefinition, type ValidateFunction } from "ajv";
 import Ajv2019 from "ajv/dist/2019.js";
 import Ajv2020 from "ajv/dist/2020.js";
+import addFormats from "ajv-formats";
 import { STRUCTURED_TOOL } from "./constants";
 
 type Usage = Pick<ResultChunk, "tokens" | "tokensUnknown" | "cost">;
@@ -155,6 +156,187 @@ export function failureFromError(error: unknown): ProviderFailure {
 	return failure;
 }
 
+const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+function isLeapYear(year: number) {
+	return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+}
+
+/** RFC 3339 §5.6 `full-date`: four digits, and a day that exists in that month. */
+function validDate(year: string, month: string, day: string) {
+	const index = Number(month) - 1;
+	const last = daysInMonth[index];
+	if (last === undefined || Number(day) < 1) return false;
+	return Number(day) <= (index === 1 && isLeapYear(Number(year)) ? 29 : last);
+}
+
+/**
+ * Leap seconds the IERS has announced, by the UTC date they end (the last was
+ * 2016-12-31). RFC 3339 §5.7 allows a leap second only where one actually occurs, and
+ * a new insertion has to be added here.
+ */
+const leapSecondDates = new Set([
+	"1972-06-30",
+	"1972-12-31",
+	"1973-12-31",
+	"1974-12-31",
+	"1975-12-31",
+	"1976-12-31",
+	"1977-12-31",
+	"1978-12-31",
+	"1979-12-31",
+	"1981-06-30",
+	"1982-06-30",
+	"1983-06-30",
+	"1985-06-30",
+	"1987-12-31",
+	"1989-12-31",
+	"1990-12-31",
+	"1992-06-30",
+	"1993-06-30",
+	"1994-06-30",
+	"1995-12-31",
+	"1997-06-30",
+	"1998-12-31",
+	"2005-12-31",
+	"2008-12-31",
+	"2012-06-30",
+	"2015-06-30",
+	"2016-12-31",
+]);
+
+function utcDay(date: Date) {
+	return [
+		String(date.getUTCFullYear()).padStart(4, "0"),
+		String(date.getUTCMonth() + 1).padStart(2, "0"),
+		String(date.getUTCDate()).padStart(2, "0"),
+	].join("-");
+}
+
+/** Whole UTC seconds of a stated wall clock, with the offset applied. */
+function utcSeconds(
+	year: string,
+	month: string,
+	day: string,
+	hour: string,
+	minute: string,
+	second: number,
+	sign: string | undefined,
+	offsetHour: string | undefined,
+	offsetMinute: string | undefined,
+) {
+	const date = new Date(0);
+	date.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+	date.setUTCHours(Number(hour), Number(minute), second, 0);
+	const offset =
+		(sign === "-" ? -1 : 1) *
+		(Number(offsetHour ?? "0") * 60 + Number(offsetMinute ?? "0"));
+	return date.getTime() / 1000 - offset * 60;
+}
+
+/** A leap second is valid only at 23:59:60 UTC on a date the IERS announced (§5.7). */
+function leapSecondValid(
+	year: string,
+	month: string,
+	day: string,
+	hour: string,
+	minute: string,
+	sign: string | undefined,
+	offsetHour: string | undefined,
+	offsetMinute: string | undefined,
+) {
+	const before = new Date(
+		utcSeconds(
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			59,
+			sign,
+			offsetHour,
+			offsetMinute,
+		) * 1000,
+	);
+	return (
+		before.getUTCHours() === 23 &&
+		before.getUTCMinutes() === 59 &&
+		leapSecondDates.has(utcDay(before))
+	);
+}
+
+const dateTimePattern =
+	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+const timePattern =
+	/^(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+function isDateTime(value: string) {
+	const match = dateTimePattern.exec(value);
+	if (match === null) return false;
+	const [
+		,
+		year,
+		month,
+		day,
+		hour,
+		minute,
+		second,
+		,
+		sign,
+		offsetHour,
+		offsetMinute,
+	] = match;
+	if (!validDate(year, month, day)) return false;
+	if (Number(hour) > 23 || Number(minute) > 59) return false;
+	if (
+		offsetHour !== undefined &&
+		(Number(offsetHour) > 23 || Number(offsetMinute) > 59)
+	)
+		return false;
+	if (Number(second) <= 59) return true;
+	return (
+		second === "60" &&
+		leapSecondValid(
+			year,
+			month,
+			day,
+			hour,
+			minute,
+			sign,
+			offsetHour,
+			offsetMinute,
+		)
+	);
+}
+
+/** A `time` has no date to anchor a leap second, so it cannot carry one. */
+function isTime(value: string) {
+	const match = timePattern.exec(value);
+	if (match === null) return false;
+	const [, hour, minute, second, , , offsetHour, offsetMinute] = match;
+	if (Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59)
+		return false;
+	return (
+		offsetHour === undefined ||
+		(Number(offsetHour) <= 23 && Number(offsetMinute) <= 59)
+	);
+}
+
+// JSON Schema §7.3.5 (2020-12) and draft-07 define `uuid` as a bare UUID; the URN
+// form is a different identifier and is not this format.
+const uuidPattern =
+	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Register a format this package validates itself. */
+function registerStrictFormat(
+	validator: InstanceType<typeof Ajv>,
+	name: string,
+	validate: (value: string) => boolean,
+) {
+	const format: FormatDefinition<string> = { type: "string", validate };
+	validator.addFormat(name, format);
+}
+
 export function compileOutputSchema(
 	schema: Record<string, unknown>,
 ): ValidateFunction {
@@ -167,11 +349,27 @@ export function compileOutputSchema(
 			: dialect === "https://json-schema.org/draft/2019-09/schema"
 				? Ajv2019
 				: Ajv;
-	return new SchemaValidator({
+	const validator = new SchemaValidator({
 		strictTypes: false,
 		strictTuples: false,
 		logger: false,
-	}).compile(schema);
+	});
+	// Archon schemas constrain strings with `format`; without ajv-formats the strict
+	// validator cannot compile them at all ("unknown format"). Unknown formats still
+	// fail compilation on purpose: a schema this process cannot enforce must not run.
+	// The optional bound keywords (`formatMinimum`, `formatMaximum` and the exclusive
+	// forms) are not supported: a schema that asks for one must fail here, before
+	// inference, rather than run with a constraint this package cannot honour.
+	addFormats(validator, { keywords: false });
+	// ajv-formats is looser than the specs these schemas name: its `date-time` accepts
+	// an offset without the colon (`+08`, `+0800`) where RFC 3339 §5.6 requires
+	// `±hh:mm`, and its `uuid` accepts a `urn:uuid:` prefix where JSON Schema §7.3.5
+	// defines a bare UUID. Dates and times are validated here; only the comparator is
+	// taken from the library so `formatMinimum`/`formatMaximum` keep working.
+	registerStrictFormat(validator, "date-time", isDateTime);
+	registerStrictFormat(validator, "time", isTime);
+	validator.addFormat("uuid", uuidPattern);
+	return validator.compile(schema);
 }
 
 type Tool = {

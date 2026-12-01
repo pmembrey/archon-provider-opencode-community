@@ -52,7 +52,7 @@ To switch an existing workflow, change its `provider` from `opencode` to `openco
 
 Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key. If an agent fails, the node cancels its siblings and reports the usage measured across the group. Tool calls keep any terminal status OpenCode reported; calls still open at cancellation are marked cancelled.
 
-Structured turns expose the requested schema on a final-result tool, and the model can use ordinary tools first. The plugin requires tool selection on supported wire formats and validates the completed submission before returning it to Archon. A structured workflow needs a backend that supports tool calling: the integration suite exercises an OpenAI-compatible endpoint, and request translation is covered for the Responses, Messages and Gemini wire formats.
+Structured turns expose the requested schema on a final-result tool, and the model can use ordinary tools first. The plugin requires tool selection on supported wire formats and validates the completed submission before returning it to Archon, including JSON Schema `format` keywords; a schema naming a format this build cannot enforce is refused rather than accepted unchecked, and the optional bound keywords (`formatMinimum`, `formatMaximum` and the exclusive forms) are unsupported, so a schema that asks for one fails before inference. A structured workflow needs a backend that supports tool calling: the integration suite exercises an OpenAI-compatible endpoint, and request translation is covered for the Responses, Messages and Gemini wire formats.
 
 ## Capability scoping
 
