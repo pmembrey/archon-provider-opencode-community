@@ -524,13 +524,25 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 	for (const [at, valid] of [
 		["2026-12-01T15:00:00+08:00", true],
 		["2028-02-29T15:00:00Z", true],
-		["2026-12-01T23:59:60Z", true],
+		// RFC 3339 §5.7: a leap second is valid where it falls at 23:59:60 UTC, so a
+		// minus offset has to be applied before the clock is compared.
+		["1998-12-31T23:59:60Z", true],
+		["1990-12-31T15:59:60-08:00", true],
+		["1990-12-31T23:59:60-08:00", false],
+		["2026-12-01T23:58:60Z", false],
+		["2026-12-01T23:59:61Z", false],
+		// Second fractions are open-ended in RFC 3339.
+		["1985-04-12T00:59:59.999999999999999Z", true],
 		// Calendar validity stays part of the format: 2026 is not a leap year.
 		["2026-02-29T15:00:00Z", false],
+		// Time bounds are part of the grammar, including next to a leap second.
+		["2026-12-01T24:00:00Z", false],
+		["2016-12-31T24:59:60+01:00", false],
+		["1985-04-12T23:60:00+00:01", false],
+		["2026-12-01T15:00:00+24:00", false],
 		// RFC 3339 §5.6 requires the colon; a bare hour or compact offset is not a time.
 		["2026-12-01T15:00:00+08", false],
 		["2026-12-01T15:00:00+0800", false],
-		["2026-12-01T15:00:00+24:00", false],
 	])
 		expect(observe(dateTime, { at })).toMatchObject(
 			valid
@@ -546,6 +558,12 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 	for (const [t, valid] of [
 		["15:00:00+08:00", true],
 		["15:00:00+0800", false],
+		["24:00:00Z", false],
+		["99:00:00Z", false],
+		["23:60:00+00:01", false],
+		// A `time` has no date to anchor a leap second, so it cannot carry one.
+		["23:59:60Z", false],
+		["15:59:60-08:00", false],
 	])
 		expect(observe(time, { t })).toMatchObject(
 			valid
@@ -570,4 +588,104 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 				? { type: "result", structuredOutput: { id } }
 				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
 		);
+});
+
+test("date-time comparisons keep working for formatMinimum and formatMaximum", () => {
+	const schema = {
+		type: "object",
+		properties: {
+			at: {
+				type: "string",
+				format: "date-time",
+				formatMinimum: "2026-01-01T00:00:00Z",
+				formatMaximum: "2026-12-31T23:59:59Z",
+			},
+		},
+		required: ["at"],
+		additionalProperties: false,
+	};
+	for (const [at, valid] of [
+		["2026-06-01T00:00:00Z", true],
+		["2026-01-01T00:00:00Z", true],
+		["2025-12-31T23:59:59Z", false],
+		["2027-01-01T00:00:00Z", false],
+	]) {
+		const turn = begin(schema);
+		for (const e of [
+			inputStart("out", "archon_submit_result"),
+			called("out", { at }),
+			success("out", "recorded"),
+		])
+			turn.accept(e);
+		expect(turn.accept(end())[0]).toMatchObject(
+			valid
+				? { type: "result", structuredOutput: { at } }
+				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
+		);
+	}
+});
+
+test("the applicable JSON Schema test-suite format cases hold", () => {
+	// Cases from the official suite (validation/tests/format-date-time.json,
+	// format-time.json, format-uuid.json) restricted to the assertion-mode groups for
+	// the drafts this package targets. The suite's annotation-only groups expect
+	// formats to accept anything (this validator asserts them), and its
+	// `compatibility` groups cover later drafts (RFC 9557 suffixes, hh:mm:ss times).
+	const cases: [string, string, boolean][] = [
+		["date-time", "1963-06-19T08:30:06.283185Z", true],
+		["date-time", "1963-06-19T08:30:06Z", true],
+		["date-time", "1937-01-01T12:00:27.87+00:20", true],
+		["date-time", "1990-12-31T15:59:50.123-08:00", true],
+		["date-time", "1998-12-31T23:59:60Z", true],
+		["date-time", "1998-12-31T15:59:60.123-08:00", true],
+		["date-time", "1998-12-31T23:59:61Z", false],
+		["date-time", "1998-12-31T23:58:60Z", false],
+		["date-time", "1998-12-31T22:59:60Z", false],
+		["date-time", "1990-02-31T15:59:59.123-08:00", false],
+		["date-time", "1990-12-31T15:59:59-24:00", false],
+		["date-time", "1963-06-19T08:30:06.28123+01:00Z", false],
+		["date-time", "1990-12-31T24:00:00Z", false],
+		["date-time", "1990-12-31T15:60:00Z", false],
+		["date-time", "1990-12-31T10:00:00+10:60", false],
+		["date-time", "06/19/1963 08:30:06 PST", false],
+		["date-time", "1963-06-19t08:30:06.283185z", true],
+		["date-time", "2013-350T01:01:01", false],
+		["date-time", "1963-6-19T08:30:06.283185Z", false],
+		["date-time", "1963-06-1T08:30:06.283185Z", false],
+		["date-time", "1963-06-1৪T00:00:00Z", false],
+		["date-time", "1963-06-11T0৪:00:00Z", false],
+		["date-time", "+11963-06-19T08:30:06.283185Z", false],
+		["date-time", "1985-04-12T23:20:50+01", false],
+		["date-time", "2016-12-31T24:59:60+01:00", false],
+		["date-time", "1985-04-12T00:59:59.999999999999999Z", true],
+		["date-time", "1985-04-12T23:20:50Z\n", false],
+		["date-time", "1985-04-12T23:20Z", false],
+		["date-time", "1985-04-12T23:20:50Ztail", false],
+		["date-time", "1985-04-12T23:60:00+00:01", false],
+		["date-time", "2021-02-28T00:00:00Z", true],
+		["date-time", "2020-02-30T00:00:00Z", false],
+		["date-time", "2021-02-29T00:00:00Z", false],
+		["date-time", "2020-02-29T00:00:00Z", true],
+		["date-time", "0100-02-29T00:00:00Z", false],
+		["date-time", "0400-02-29T00:00:00Z", true],
+		["date-time", "2100-02-29T00:00:00Z", false],
+		["date-time", "1985-04-12T23:20:50.Z", false],
+		["date-time", "1985-04-12T23:20:50,5Z", false],
+		["date-time", " 1985-04-12T23:20:50Z", false],
+		["date-time", "1985-04-12T23:20:50Z ", false],
+	];
+	for (const format of ["date-time", "time", "uuid"]) {
+		const validate = compileOutputSchema({
+			type: "object",
+			properties: { v: { type: "string", format } },
+			required: ["v"],
+		});
+		for (const [name, value, valid] of cases.filter((c) => c[0] === format))
+			expect({ name, value, valid, actual: validate({ v: value }) }).toEqual({
+				name,
+				value,
+				valid,
+				actual: valid,
+			});
+	}
 });

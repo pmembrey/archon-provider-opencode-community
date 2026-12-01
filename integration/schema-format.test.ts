@@ -58,6 +58,8 @@ test("submissions that violate a string format fail the turn instead of passing 
 		["a date-only value", schema, { at: "2026-12-01" }],
 		["an offset without minutes", schema, { at: "2026-12-01T15:00:00+08" }],
 		["a compact offset", schema, { at: "2026-12-01T15:00:00+0800" }],
+		["an hour of 24", schema, { at: "2026-12-01T24:00:00Z" }],
+		["a leap second off UTC", schema, { at: "1990-12-31T23:59:60-08:00" }],
 		[
 			"a UUID URN",
 			uuidSchema,

@@ -22,7 +22,7 @@ import {
 	isProviderRequestError,
 	isUnsupportedModelError,
 } from "@opencode/client";
-import Ajv, { type ValidateFunction } from "ajv";
+import Ajv, { type FormatDefinition, type ValidateFunction } from "ajv";
 import Ajv2019 from "ajv/dist/2019.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
@@ -156,6 +156,10 @@ export function failureFromError(error: unknown): ProviderFailure {
 	return failure;
 }
 
+type FormatEntry = {
+	compare?: (left: string, right: string) => number;
+};
+
 const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 function isLeapYear(year: number) {
@@ -166,53 +170,119 @@ function isLeapYear(year: number) {
 function validDate(year: string, month: string, day: string) {
 	const index = Number(month) - 1;
 	const last = daysInMonth[index];
-	if (Number(day) < 1 || last === undefined) return false;
+	if (last === undefined || Number(day) < 1) return false;
 	return Number(day) <= (index === 1 && isLeapYear(Number(year)) ? 29 : last);
 }
 
-/** RFC 3339 §5.6 `time`: `HH:MM:SS[.fff]` plus `Z` or a `±HH:MM` offset. */
+/**
+ * A leap second is only valid where it falls at 23:59:60 UTC (RFC 3339 §5.7), so the
+ * local clock has to be shifted by the stated offset before deciding.
+ */
+function leapSecondAtUtc(
+	hour: string,
+	minute: string,
+	sign: string | undefined,
+	offsetHour: string | undefined,
+	offsetMinute: string | undefined,
+) {
+	const offset =
+		(sign === "-" ? -1 : 1) *
+		(Number(offsetHour ?? "0") * 60 + Number(offsetMinute ?? "0"));
+	const utc =
+		(((Number(hour) * 60 + Number(minute) - offset) % 1440) + 1440) % 1440;
+	return utc === 23 * 60 + 59;
+}
+
+/**
+ * RFC 3339 §5.6 `time`: `HH:MM:SS[.fff]` with a `Z` or `±HH:MM` offset. `time` has no
+ * date to anchor a leap second, so it is rejected there; `date-time` accepts one only
+ * where it lands on 23:59:60 UTC.
+ */
 function validTime(
 	hour: string,
 	minute: string,
 	second: string,
-	offsetHour?: string,
-	offsetMinute?: string,
+	sign: string | undefined,
+	offsetHour: string | undefined,
+	offsetMinute: string | undefined,
+	allowLeapSecond: boolean,
 ) {
-	const h = Number(hour);
-	const m = Number(minute);
-	const s = Number(second);
-	const leapSecond = s === 60 && h === 23 && m === 59;
-	if (m > 59 || (s > 59 && !leapSecond)) return false;
-	if (offsetHour === undefined) return true;
-	return Number(offsetHour) <= 23 && Number(offsetMinute ?? "0") <= 59;
+	if (Number(hour) > 23 || Number(minute) > 59) return false;
+	if (
+		offsetHour !== undefined &&
+		(Number(offsetHour) > 23 || Number(offsetMinute ?? "0") > 59)
+	)
+		return false;
+	if (Number(second) > 59)
+		return (
+			allowLeapSecond &&
+			second === "60" &&
+			leapSecondAtUtc(hour, minute, sign, offsetHour, offsetMinute)
+		);
+	return true;
 }
 
 const dateTimePattern =
-	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+	/^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 const timePattern =
-	/^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|[+-](\d{2}):(\d{2}))$/;
+	/^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 
 function isDateTime(value: string) {
 	const match = dateTimePattern.exec(value);
+	if (match === null) return false;
+	const [
+		,
+		year,
+		month,
+		day,
+		hour,
+		minute,
+		second,
+		sign,
+		offsetHour,
+		offsetMinute,
+	] = match;
 	return (
-		match !== null &&
-		validDate(match[1], match[2], match[3]) &&
-		validTime(match[4], match[5], match[6], match[7], match[8])
+		validDate(year, month, day) &&
+		validTime(hour, minute, second, sign, offsetHour, offsetMinute, true)
 	);
 }
 
 function isTime(value: string) {
 	const match = timePattern.exec(value);
-	return (
-		match !== null &&
-		validTime(match[1], match[2], match[3], match[4], match[5])
-	);
+	if (match === null) return false;
+	const [, hour, minute, second, sign, offsetHour, offsetMinute] = match;
+	return validTime(hour, minute, second, sign, offsetHour, offsetMinute, false);
 }
 
 // JSON Schema §7.3.5 (2020-12) and draft-07 define `uuid` as a bare UUID; the URN
 // form is a different identifier and is not this format.
 const uuidPattern =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Replace a library format's validator while keeping its comparator.
+ *
+ * Ajv's `formatMinimum`/`formatMaximum` call the format's `compare`, so a format
+ * replaced by a validator alone breaks those keywords. The companion validators are
+ * not reused: ajv-formats accepts hour 24 and minute 60 and rejects second fractions
+ * longer than nine digits, which RFC 3339 leaves open.
+ */
+function registerStrictFormat(
+	validator: InstanceType<typeof Ajv>,
+	name: string,
+	validate: (value: string) => boolean,
+) {
+	const compare = (
+		validator.formats as Record<string, FormatEntry | undefined>
+	)[name]?.compare;
+	const format: FormatDefinition<string> = {
+		type: "string",
+		validate,
+		...(compare === undefined ? {} : { compare }),
+	};
+	validator.addFormat(name, format);
+}
 
 export function compileOutputSchema(
 	schema: Record<string, unknown>,
@@ -235,12 +305,13 @@ export function compileOutputSchema(
 	// validator cannot compile them at all ("unknown format"). Unknown formats still
 	// fail compilation on purpose: a schema this process cannot enforce must not run.
 	addFormats(validator);
-	// ajv-formats' own definitions are looser than the specs these schemas name:
-	// its `date-time` accepts an offset without the colon (`+08`, `+0800`) and its
-	// `uuid` accepts a `urn:uuid:` prefix. RFC 3339 §5.6 and JSON Schema §7.3.5
-	// require the strict forms, so both are replaced here.
-	validator.addFormat("date-time", { type: "string", validate: isDateTime });
-	validator.addFormat("time", { type: "string", validate: isTime });
+	// ajv-formats is looser than the specs these schemas name: its `date-time` accepts
+	// an offset without the colon (`+08`, `+0800`) where RFC 3339 §5.6 requires
+	// `±hh:mm`, and its `uuid` accepts a `urn:uuid:` prefix where JSON Schema §7.3.5
+	// defines a bare UUID. Dates and times are validated here; only the comparator is
+	// taken from the library so `formatMinimum`/`formatMaximum` keep working.
+	registerStrictFormat(validator, "date-time", isDateTime);
+	registerStrictFormat(validator, "time", isTime);
 	validator.addFormat("uuid", uuidPattern);
 	return validator.compile(schema);
 }
