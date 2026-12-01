@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import * as zlib from "node:zlib";
 import type { Plugin } from "@opencode/plugin";
 
 // This module is embedded as source and loaded by the operator's OpenCode process.
@@ -116,6 +117,40 @@ export function requireResultTool(body: unknown, name: string) {
 	throw new Error(
 		"OpenCode did not encode the Archon result tool on a supported structured-output transport",
 	);
+}
+
+type Decompressor = (bytes: Uint8Array) => Uint8Array;
+
+// OpenCode 2.4 compresses model request bodies sent to opencode.ai endpoints and hands
+// the still-encoded request to the `http.request` hook, so the body has to be decoded
+// before it can be read as JSON.
+const decompressors: Readonly<Record<string, Decompressor | undefined>> = {
+	gzip: zlib.gunzipSync,
+	deflate: zlib.inflateSync,
+	br: zlib.brotliDecompressSync,
+	zstd: (zlib as { zstdDecompressSync?: Decompressor }).zstdDecompressSync,
+};
+
+function decodeRequestBody(bytes: Uint8Array, encoding: string | undefined) {
+	if (!encoding || encoding === "identity") return bytes;
+	const name = encoding === "x-gzip" ? "gzip" : encoding;
+	const decompress = decompressors[name];
+	if (!decompress)
+		throw new Error(
+			`OpenCode encoded the request body with an unsupported ${name} encoding`,
+		);
+	return decompress(bytes);
+}
+
+async function readJsonRequestBody(request: Request) {
+	const bytes = new Uint8Array(await request.clone().arrayBuffer());
+	const encoding = request.headers
+		.get("content-encoding")
+		?.trim()
+		.toLowerCase();
+	return JSON.parse(
+		new TextDecoder().decode(decodeRequestBody(bytes, encoding)),
+	) as unknown;
 }
 
 export default {
@@ -303,9 +338,12 @@ export default {
 				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
 					const original = event.request;
-					const body = constrain(state, await original.clone().json());
+					const body = constrain(state, await readJsonRequestBody(original));
 					const headers = new Headers(original.headers);
 					headers.delete("content-length");
+					// The rewritten body is plain JSON. OpenCode sends the hook's bytes with
+					// the hook's headers, so a surviving content-encoding would mislabel them.
+					headers.delete("content-encoding");
 					event.request = new Request(original, {
 						headers,
 						body: JSON.stringify(body),

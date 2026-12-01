@@ -535,3 +535,138 @@ test("forcing a terminal tool does not widen an operator's narrower tool choice"
 	};
 	expect(requireResultTool(disabled, name)).toBe(disabled);
 });
+
+test("compressed primary requests are read and rewritten as plain JSON", async () => {
+	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { gzipSync } = await import("node:zlib");
+	const { default: plugin } = await import("../src/opencode-plugin");
+	const dir = await mkdtemp(join(tmpdir(), "oc-compressed-"));
+	try {
+		const file = join(dir, "settings.json");
+		await writeFile(
+			file,
+			JSON.stringify({ token: "once", tool: name, schema }),
+		);
+		type Run = (
+			input: unknown,
+			context: { sessionID: string },
+		) => Promise<{ content: string }>;
+		type PromptEvent = {
+			sessionID: string;
+			messageID: string;
+			metadata: Record<string, string>;
+		};
+		type ContextEvent = {
+			sessionID: string;
+			messages: { id: string }[];
+			tools: Record<string, unknown>;
+			system: { type: string; text: string }[];
+		};
+		type HttpEvent = { sessionID: string; kind: string; request: Request };
+		let run: Run | undefined;
+		const handlers: {
+			prompt?: (event: PromptEvent) => void;
+			context?: (event: ContextEvent) => void;
+			http?: (event: HttpEvent) => Promise<void>;
+		} = {};
+		const context = {
+			options: { settings: file },
+			event: {
+				subscribe: () => ({
+					[Symbol.asyncIterator]: async function* () {},
+				}),
+			},
+			session: {
+				hook: (kind: string, handler: unknown) => {
+					if (kind === "prompt")
+						handlers.prompt = handler as (event: PromptEvent) => void;
+					if (kind === "context")
+						handlers.context = handler as (event: ContextEvent) => void;
+					if (kind === "http.request")
+						handlers.http = handler as (event: HttpEvent) => Promise<void>;
+				},
+			},
+			tool: {
+				transform: (
+					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
+				) =>
+					register({
+						add: (tool) => {
+							run = tool.execute;
+						},
+					}),
+			},
+		};
+		await plugin.setup(
+			context as unknown as Parameters<typeof plugin.setup>[0],
+		);
+		handlers.prompt!({
+			sessionID: "s",
+			messageID: "m1",
+			metadata: { archonTurn: "once" },
+		});
+		handlers.context!({
+			sessionID: "s",
+			messages: [{ id: "m1" }],
+			tools: { [name]: {} },
+			system: [],
+		});
+
+		// OpenCode 2.4 gzips bodies sent to opencode.ai endpoints and hands the request to
+		// the hook before the body is decoded.
+		const encoded = gzipSync(
+			JSON.stringify({
+				tools: [{ type: "function", function: { name, parameters: schema } }],
+			}),
+		);
+		expect([...encoded.subarray(0, 2)]).toEqual([0x1f, 0x8b]);
+		const event: HttpEvent = {
+			sessionID: "s",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"content-encoding": "gzip",
+				},
+				body: encoded,
+			}),
+		};
+		await handlers.http!(event);
+		expect(event.request.headers.get("content-encoding")).toBeNull();
+		expect(event.request.headers.get("content-length")).toBeNull();
+		expect(JSON.parse(await event.request.text()).tool_choice).toBe("required");
+		await expect(run!({ count: 1 }, { sessionID: "s" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+
+		// An encoding this runtime cannot decode fails closed instead of shipping bytes as JSON.
+		handlers.prompt!({
+			sessionID: "t",
+			messageID: "t1",
+			metadata: { archonTurn: "once" },
+		});
+		handlers.context!({
+			sessionID: "t",
+			messages: [{ id: "t1" }],
+			tools: { [name]: {} },
+			system: [],
+		});
+		const opaque: HttpEvent = {
+			sessionID: "t",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				headers: { "content-encoding": "compress" },
+				body: "private-request-data",
+			}),
+		};
+		await expect(handlers.http!(opaque)).rejects.toThrow(
+			/^OpenCode .*structured-output transport.*HTTP request/,
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
