@@ -536,11 +536,11 @@ test("forcing a terminal tool does not widen an operator's narrower tool choice"
 	expect(requireResultTool(disabled, name)).toBe(disabled);
 });
 
-test("compressed primary requests are read and rewritten as plain JSON", async () => {
+test("a compressed primary request is rewritten in its original encoding", async () => {
 	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
 	const { join } = await import("node:path");
 	const { tmpdir } = await import("node:os");
-	const { gzipSync } = await import("node:zlib");
+	const { gunzipSync, gzipSync } = await import("node:zlib");
 	const { default: plugin } = await import("../src/opencode-plugin");
 	const dir = await mkdtemp(join(tmpdir(), "oc-compressed-"));
 	try {
@@ -602,27 +602,35 @@ test("compressed primary requests are read and rewritten as plain JSON", async (
 		await plugin.setup(
 			context as unknown as Parameters<typeof plugin.setup>[0],
 		);
-		handlers.prompt!({
-			sessionID: "s",
-			messageID: "m1",
-			metadata: { archonTurn: "once" },
-		});
-		handlers.context!({
-			sessionID: "s",
-			messages: [{ id: "m1" }],
-			tools: { [name]: {} },
-			system: [],
-		});
+		const activate = (sessionID: string, messageID: string) => {
+			handlers.prompt!({
+				sessionID,
+				messageID,
+				metadata: { archonTurn: "once" },
+			});
+			handlers.context!({
+				sessionID,
+				messages: [{ id: messageID }],
+				tools: { [name]: {} },
+				system: [],
+			});
+		};
+		activate("s", "m1");
+		activate("p", "p1");
 
-		// OpenCode 2.4 gzips bodies sent to opencode.ai endpoints and hands the request to
-		// the hook before the body is decoded.
-		const encoded = gzipSync(
-			JSON.stringify({
-				tools: [{ type: "function", function: { name, parameters: schema } }],
-			}),
-		);
+		// OpenCode compresses request bodies (by default for opencode.ai endpoints from
+		// 2.4) and hands the hook the still-encoded request. A turn payload is large
+		// enough that re-sending it uncompressed can exceed an endpoint's body limit.
+		const history = "context ".repeat(4096);
+		const prompt = {
+			model: "opencode/gpt-6.2",
+			system: history,
+			tools: [{ type: "function", function: { name, parameters: schema } }],
+		};
+		const plain = JSON.stringify(prompt);
+		const encoded = gzipSync(plain);
 		expect([...encoded.subarray(0, 2)]).toEqual([0x1f, 0x8b]);
-		const event: HttpEvent = {
+		const compressed: HttpEvent = {
 			sessionID: "s",
 			kind: "primary",
 			request: new Request("http://fixture.invalid", {
@@ -634,26 +642,37 @@ test("compressed primary requests are read and rewritten as plain JSON", async (
 				body: encoded,
 			}),
 		};
-		await handlers.http!(event);
-		expect(event.request.headers.get("content-encoding")).toBeNull();
-		expect(event.request.headers.get("content-length")).toBeNull();
-		expect(JSON.parse(await event.request.text()).tool_choice).toBe("required");
+		await handlers.http!(compressed);
+		expect(compressed.request.headers.get("content-encoding")).toBe("gzip");
+		expect(compressed.request.headers.get("content-length")).toBeNull();
+		const rewritten = new Uint8Array(await compressed.request.arrayBuffer());
+		expect([...rewritten.subarray(0, 2)]).toEqual([0x1f, 0x8b]);
+		expect(rewritten.length).toBeLessThan(plain.length / 2);
+		const body = JSON.parse(gunzipSync(rewritten).toString("utf8"));
+		expect(body.tool_choice).toBe("required");
+		expect(body.model).toBe(prompt.model);
+		expect(body.system).toBe(history);
 		await expect(run!({ count: 1 }, { sessionID: "s" })).resolves.toMatchObject(
 			{ content: expect.stringContaining("submitted") },
 		);
 
+		// An unencoded request stays unencoded: the rewrite must not invent a header.
+		const uncompressed: HttpEvent = {
+			sessionID: "p",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				body: JSON.stringify(prompt),
+			}),
+		};
+		await handlers.http!(uncompressed);
+		expect(uncompressed.request.headers.get("content-encoding")).toBeNull();
+		expect(await uncompressed.request.json()).toMatchObject({
+			tool_choice: "required",
+		});
+
 		// An encoding this runtime cannot decode fails closed instead of shipping bytes as JSON.
-		handlers.prompt!({
-			sessionID: "t",
-			messageID: "t1",
-			metadata: { archonTurn: "once" },
-		});
-		handlers.context!({
-			sessionID: "t",
-			messages: [{ id: "t1" }],
-			tools: { [name]: {} },
-			system: [],
-		});
+		activate("t", "t1");
 		const opaque: HttpEvent = {
 			sessionID: "t",
 			kind: "primary",

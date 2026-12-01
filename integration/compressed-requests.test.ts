@@ -22,10 +22,18 @@ const schema = {
 };
 
 test("a compressed model request still enforces structured output", async () => {
-	const seen: Array<{ encoding: string | null; choice: unknown }> = [];
+	const seen: Array<{
+		encoding: string | null;
+		choice: unknown;
+		compressed: boolean;
+	}> = [];
 	await withFixture(
 		(req, _signal, meta) => {
-			seen.push({ encoding: meta.contentEncoding, choice: req.tool_choice });
+			seen.push({
+				encoding: meta.contentEncoding,
+				choice: req.tool_choice,
+				compressed: meta.byteLength < meta.bodyLength,
+			});
 			const tools = req.tools ?? [];
 			const result = tools.find((t) => t.function.name === STRUCTURED_TOOL);
 			if (tools.length > 0) {
@@ -59,15 +67,20 @@ test("a compressed model request still enforces structured output", async () => 
 				stopReason: "end_turn",
 			});
 			expect(seen).toHaveLength(3);
-			// The plugin decoded every request it rewrites and dropped the header it no
-			// longer satisfies, so the backend sees plain JSON and the enforced tool.
+			// Every request keeps the driver's encoding, including the two the plugin
+			// rewrites: re-sending a turn's payload uncompressed can exceed an endpoint's
+			// body limit. The enforced tool proves the rewrite happened in both.
 			expect(seen.slice(0, 2)).toEqual([
-				{ encoding: null, choice: "required" },
-				{ encoding: null, choice: "required" },
+				{ encoding: "gzip", choice: "required", compressed: true },
+				{ encoding: "gzip", choice: "required", compressed: true },
 			]);
 			// Once the result is submitted the plugin stops rewriting, so the closing step
-			// keeps the driver's compression; a real endpoint accepts it, as this one does.
-			expect(seen[2]).toEqual({ encoding: "gzip", choice: undefined });
+			// arrives compressed straight from the driver.
+			expect(seen[2]).toEqual({
+				encoding: "gzip",
+				choice: undefined,
+				compressed: true,
+			});
 		},
 		{},
 		{},

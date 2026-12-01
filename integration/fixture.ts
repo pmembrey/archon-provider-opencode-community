@@ -90,6 +90,10 @@ export function callTool(
 export interface RequestMeta {
 	/** `content-encoding` the stub backend received, or null when the body was plain. */
 	contentEncoding: string | null;
+	/** Bytes the stub backend received. */
+	byteLength: number;
+	/** Bytes the same body would take as plain JSON. */
+	bodyLength: number;
 }
 
 export async function withFixture(
@@ -137,15 +141,17 @@ export async function withFixture(
 					return new Response(null, { status: 404 });
 				try {
 					const encoding = req.headers.get("content-encoding");
-					const body =
+					const raw = new Uint8Array(await req.arrayBuffer());
+					const body = JSON.parse(
 						encoding === "gzip"
-							? JSON.parse(
-									gunzipSync(new Uint8Array(await req.arrayBuffer())).toString(
-										"utf8",
-									),
-								)
-							: await req.json();
-					return await handler(body, req.signal, { contentEncoding: encoding });
+							? gunzipSync(raw).toString("utf8")
+							: new TextDecoder().decode(raw),
+					);
+					return await handler(body, req.signal, {
+						contentEncoding: encoding,
+						byteLength: raw.byteLength,
+						bodyLength: Buffer.byteLength(JSON.stringify(body)),
+					});
 				} catch (cause) {
 					failures.push(cause);
 					return Response.json(
