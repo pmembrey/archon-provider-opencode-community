@@ -535,3 +535,157 @@ test("forcing a terminal tool does not widen an operator's narrower tool choice"
 	};
 	expect(requireResultTool(disabled, name)).toBe(disabled);
 });
+
+test("a compressed primary request is rewritten in its original encoding", async () => {
+	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { gunzipSync, gzipSync } = await import("node:zlib");
+	const { default: plugin } = await import("../src/opencode-plugin");
+	const dir = await mkdtemp(join(tmpdir(), "oc-compressed-"));
+	try {
+		const file = join(dir, "settings.json");
+		await writeFile(
+			file,
+			JSON.stringify({ token: "once", tool: name, schema }),
+		);
+		type Run = (
+			input: unknown,
+			context: { sessionID: string },
+		) => Promise<{ content: string }>;
+		type PromptEvent = {
+			sessionID: string;
+			messageID: string;
+			metadata: Record<string, string>;
+		};
+		type ContextEvent = {
+			sessionID: string;
+			messages: { id: string }[];
+			tools: Record<string, unknown>;
+			system: { type: string; text: string }[];
+		};
+		type HttpEvent = { sessionID: string; kind: string; request: Request };
+		let run: Run | undefined;
+		const handlers: {
+			prompt?: (event: PromptEvent) => void;
+			context?: (event: ContextEvent) => void;
+			http?: (event: HttpEvent) => Promise<void>;
+		} = {};
+		const context = {
+			options: { settings: file },
+			event: {
+				subscribe: () => ({
+					[Symbol.asyncIterator]: async function* () {},
+				}),
+			},
+			session: {
+				hook: (kind: string, handler: unknown) => {
+					if (kind === "prompt")
+						handlers.prompt = handler as (event: PromptEvent) => void;
+					if (kind === "context")
+						handlers.context = handler as (event: ContextEvent) => void;
+					if (kind === "http.request")
+						handlers.http = handler as (event: HttpEvent) => Promise<void>;
+				},
+			},
+			tool: {
+				transform: (
+					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
+				) =>
+					register({
+						add: (tool) => {
+							run = tool.execute;
+						},
+					}),
+			},
+		};
+		await plugin.setup(
+			context as unknown as Parameters<typeof plugin.setup>[0],
+		);
+		const activate = (sessionID: string, messageID: string) => {
+			handlers.prompt!({
+				sessionID,
+				messageID,
+				metadata: { archonTurn: "once" },
+			});
+			handlers.context!({
+				sessionID,
+				messages: [{ id: messageID }],
+				tools: { [name]: {} },
+				system: [],
+			});
+		};
+		activate("s", "m1");
+		activate("p", "p1");
+
+		// OpenCode compresses request bodies (by default for opencode.ai endpoints from
+		// 2.4) and hands the hook the still-encoded request. A turn payload is large
+		// enough that re-sending it uncompressed can exceed an endpoint's body limit.
+		const history = "context ".repeat(4096);
+		const prompt = {
+			model: "opencode/gpt-6.2",
+			system: history,
+			tools: [{ type: "function", function: { name, parameters: schema } }],
+		};
+		const plain = JSON.stringify(prompt);
+		const encoded = gzipSync(plain);
+		expect([...encoded.subarray(0, 2)]).toEqual([0x1f, 0x8b]);
+		const compressed: HttpEvent = {
+			sessionID: "s",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"content-encoding": "gzip",
+				},
+				body: encoded,
+			}),
+		};
+		await handlers.http!(compressed);
+		expect(compressed.request.headers.get("content-encoding")).toBe("gzip");
+		expect(compressed.request.headers.get("content-length")).toBeNull();
+		const rewritten = new Uint8Array(await compressed.request.arrayBuffer());
+		expect([...rewritten.subarray(0, 2)]).toEqual([0x1f, 0x8b]);
+		expect(rewritten.length).toBeLessThan(plain.length / 2);
+		const body = JSON.parse(gunzipSync(rewritten).toString("utf8"));
+		expect(body.tool_choice).toBe("required");
+		expect(body.model).toBe(prompt.model);
+		expect(body.system).toBe(history);
+		await expect(run!({ count: 1 }, { sessionID: "s" })).resolves.toMatchObject(
+			{ content: expect.stringContaining("submitted") },
+		);
+
+		// An unencoded request stays unencoded: the rewrite must not invent a header.
+		const uncompressed: HttpEvent = {
+			sessionID: "p",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				body: JSON.stringify(prompt),
+			}),
+		};
+		await handlers.http!(uncompressed);
+		expect(uncompressed.request.headers.get("content-encoding")).toBeNull();
+		expect(await uncompressed.request.json()).toMatchObject({
+			tool_choice: "required",
+		});
+
+		// An encoding this runtime cannot decode fails closed instead of shipping bytes as JSON.
+		activate("t", "t1");
+		const opaque: HttpEvent = {
+			sessionID: "t",
+			kind: "primary",
+			request: new Request("http://fixture.invalid", {
+				method: "POST",
+				headers: { "content-encoding": "compress" },
+				body: "private-request-data",
+			}),
+		};
+		await expect(handlers.http!(opaque)).rejects.toThrow(
+			/^OpenCode .*structured-output transport.*HTTP request/,
+		);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});

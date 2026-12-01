@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import * as zlib from "node:zlib";
 import type { Plugin } from "@opencode/plugin";
 
 // This module is embedded as source and loaded by the operator's OpenCode process.
@@ -116,6 +117,98 @@ export function requireResultTool(body: unknown, name: string) {
 	throw new Error(
 		"OpenCode did not encode the Archon result tool on a supported structured-output transport",
 	);
+}
+
+type SyncCodec = (bytes: Uint8Array) => Uint8Array;
+type Compressor = (
+	bytes: Uint8Array,
+	callback: (error: Error | null, result: Uint8Array) => void,
+) => void;
+
+// `node:zlib` grows codecs over time (zstd arrived later), and OpenCode feature-detects
+// them itself, so a runtime without one must degrade instead of failing to load.
+const extras = zlib as {
+	zstdDecompressSync?: SyncCodec;
+	zstdCompress?: Compressor;
+};
+
+// OpenCode compresses model request bodies (2.4 turns it on by default for
+// opencode.ai endpoints) and hands the still-encoded request to the `http.request`
+// hook, so the body has to be decoded before it can be read as JSON.
+const decompressors: Readonly<Record<string, SyncCodec | undefined>> = {
+	gzip: zlib.gunzipSync,
+	deflate: zlib.inflateSync,
+	br: zlib.brotliDecompressSync,
+	zstd: extras.zstdDecompressSync,
+};
+
+// The rewrite sends the body back in the encoding the caller chose: dropping it would
+// inflate a turn's request several-fold and hard-fail against endpoints with a body
+// limit. Compression runs off the main thread for the same reason OpenCode moved its
+// own to async node:zlib — a payload can be megabytes of base64.
+const compressors: Readonly<Record<string, Compressor | undefined>> = {
+	gzip: zlib.gzip,
+	deflate: zlib.deflate,
+	br: zlib.brotliCompress,
+	zstd: extras.zstdCompress,
+};
+
+/** The caller's encoding, normalized, or nothing when the body is plain. */
+function bodyEncoding(request: Request) {
+	const value = request.headers.get("content-encoding")?.trim().toLowerCase();
+	if (!value || value === "identity") return undefined;
+	return value === "x-gzip" ? "gzip" : value;
+}
+
+function decodeRequestBody(bytes: Uint8Array, encoding: string) {
+	const decompress = decompressors[encoding];
+	if (!decompress)
+		throw new Error(
+			`OpenCode encoded the request body with an unsupported ${encoding} encoding`,
+		);
+	return decompress(bytes);
+}
+
+async function readJsonRequestBody(
+	request: Request,
+	encoding: string | undefined,
+) {
+	const bytes = new Uint8Array(await request.clone().arrayBuffer());
+	return JSON.parse(
+		new TextDecoder().decode(
+			encoding === undefined ? bytes : decodeRequestBody(bytes, encoding),
+		),
+	) as unknown;
+}
+
+function compressBody(bytes: Uint8Array, compress: Compressor) {
+	return new Promise<Uint8Array>((resolve, reject) => {
+		compress(bytes, (error, result) =>
+			error ? reject(error) : resolve(result),
+		);
+	});
+}
+
+/**
+ * Re-encode a rewritten body in the caller's encoding. A runtime without that codec,
+ * or a failed compression, falls back to plain JSON: the caller must then drop the
+ * header it no longer satisfies.
+ */
+async function encodeRequestBody(
+	body: unknown,
+	encoding: string | undefined,
+): Promise<{ body: string | Uint8Array; encoding?: string }> {
+	const json = JSON.stringify(body);
+	const compress = encoding === undefined ? undefined : compressors[encoding];
+	if (encoding === undefined || compress === undefined) return { body: json };
+	try {
+		return {
+			body: await compressBody(new TextEncoder().encode(json), compress),
+			encoding,
+		};
+	} catch {
+		return { body: json };
+	}
 }
 
 export default {
@@ -303,12 +396,25 @@ export default {
 				if (!state || event.kind !== "primary" || state.submitted) return;
 				try {
 					const original = event.request;
-					const body = constrain(state, await original.clone().json());
+					const encoding = bodyEncoding(original);
+					const body = constrain(
+						state,
+						await readJsonRequestBody(original, encoding),
+					);
+					const rewritten = await encodeRequestBody(body, encoding);
 					const headers = new Headers(original.headers);
 					headers.delete("content-length");
+					// OpenCode sends the hook's bytes with the hook's headers, so the header
+					// has to match the body that was actually produced.
+					if (rewritten.encoding === undefined)
+						headers.delete("content-encoding");
+					else headers.set("content-encoding", rewritten.encoding);
 					event.request = new Request(original, {
 						headers,
-						body: JSON.stringify(body),
+						body:
+							typeof rewritten.body === "string"
+								? rewritten.body
+								: new Uint8Array(rewritten.body),
 					});
 				} catch {
 					state.transport = "unsupported";

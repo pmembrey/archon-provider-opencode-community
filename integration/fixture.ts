@@ -4,6 +4,7 @@ import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { gunzipSync } from "node:zlib";
 import { connectProvider } from "@archon/provider-contract/plugin";
 import { providerAssetName } from "../scripts/release";
 
@@ -86,14 +87,25 @@ export function callTool(
 	);
 }
 
+export interface RequestMeta {
+	/** `content-encoding` the stub backend received, or null when the body was plain. */
+	contentEncoding: string | null;
+	/** Bytes the stub backend received. */
+	byteLength: number;
+	/** Bytes the same body would take as plain JSON. */
+	bodyLength: number;
+}
+
 export async function withFixture(
 	handler: (
 		req: CompletionRequest,
 		signal: AbortSignal,
+		meta: RequestMeta,
 	) => Response | Promise<Response>,
 	body: (fixture: Fixture) => Promise<void>,
 	extraConfig: Record<string, unknown> = {},
 	extraEnv: Record<string, string> = {},
+	providerSettings: Record<string, unknown> = {},
 ) {
 	const cli = process.env.OPENCODE_V2_BIN || Bun.which("opencode");
 	if (!cli)
@@ -128,7 +140,18 @@ export async function withFixture(
 				if (new URL(req.url).pathname !== "/v1/chat/completions")
 					return new Response(null, { status: 404 });
 				try {
-					return await handler(await req.json(), req.signal);
+					const encoding = req.headers.get("content-encoding");
+					const raw = new Uint8Array(await req.arrayBuffer());
+					const body = JSON.parse(
+						encoding === "gzip"
+							? gunzipSync(raw).toString("utf8")
+							: new TextDecoder().decode(raw),
+					);
+					return await handler(body, req.signal, {
+						contentEncoding: encoding,
+						byteLength: raw.byteLength,
+						bodyLength: Buffer.byteLength(JSON.stringify(body)),
+					});
 				} catch (cause) {
 					failures.push(cause);
 					return Response.json(
@@ -226,7 +249,10 @@ export async function withFixture(
 						name: "Fixture",
 						env: ["FIXTURE_MODEL_KEY"],
 						package: "@opencode/ai/providers/openai-compatible",
-						settings: { baseURL: `${server.url.origin}/v1` },
+						settings: {
+							baseURL: `${server.url.origin}/v1`,
+							...providerSettings,
+						},
 						models: {
 							"org/model": { name: "Fixture model" },
 							alternate: { name: "Alternate" },
