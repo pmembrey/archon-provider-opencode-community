@@ -76,6 +76,11 @@ Before changing stateful runtime/plugin behavior:
   delivered. Do not revoke or reset a running turn in that hook. Record the
   queued message and apply its tagged/untagged decision only when it appears in
   a request context.
+- A tagged prompt activates only when its message is delivered, even when the
+  session has no Archon state yet. Queuing a tagged prompt behind an ordinary
+  turn, or cancelling it before delivery, must not change that running turn.
+- One model request can contain several newly delivered prompts (steering).
+  Consume all of them in message order and apply the last one's decision.
 - `experimental.idle` runs after the final model step when there is no pending
   input. It does not run after failure or interruption. Retire active state
   there, and also from terminal execution events; preserve queued prompts for

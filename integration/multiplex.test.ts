@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type {
 	ModelRef,
 	OpenCodeClient,
@@ -473,6 +475,177 @@ test("a completed turn does not disable later synthetic work", async () => {
 					},
 				);
 			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
+
+test("steering messages delivered in one request apply the last prompt", async () => {
+	const firstStarted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	const steeredRequest = Promise.withResolvers<CompletionRequest>();
+	let initialRequests = 0;
+
+	await withFixture(
+		(req) => {
+			const prompt = userText(req);
+			if (prompt.includes("initial-turn")) {
+				if (initialRequests++ === 0) {
+					firstStarted.resolve();
+					return releaseFirst.promise.then(() =>
+						callTool(req, "read", { path: "fixture.txt" }),
+					);
+				}
+				return answer(req, "after initial");
+			}
+			if (prompt.includes("steer-1") || prompt.includes("steer-2")) {
+				steeredRequest.resolve(req);
+				return answer(req, "steered");
+			}
+			return answer(req, "other");
+		},
+		async (fixture) => {
+			await writeFile(join(fixture.cwd, "fixture.txt"), "steering fixture");
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Steering",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						await client.session.prompt({
+							sessionID: session.id,
+							text: "initial-turn",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						await withTimeout(
+							firstStarted.promise,
+							15_000,
+							"initial request did not start",
+						);
+						await client.session.prompt({
+							sessionID: session.id,
+							text: "steer-1",
+							delivery: "steer",
+						});
+						await client.session.prompt({
+							sessionID: session.id,
+							text: "steer-2",
+							delivery: "steer",
+							metadata: scope.metadata,
+						});
+						releaseFirst.resolve();
+						const steered = await withTimeout(
+							steeredRequest.promise,
+							15_000,
+							"steered request did not start",
+						);
+						const messages = JSON.stringify(steered.messages);
+						expect(messages).toContain("steer-1");
+						expect(messages).toContain("steer-2");
+						const names = steered.tools?.map((tool) => tool.function.name);
+						expect(names).toContain(STRUCTURED_TOOL);
+						expect(steered.tool_choice).toBe("required");
+					},
+				);
+			} finally {
+				releaseFirst.resolve();
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
+
+test("a queued tagged follow-up does not affect an ordinary turn in flight", async () => {
+	const firstStarted = Promise.withResolvers<void>();
+	const releaseFirst = Promise.withResolvers<void>();
+	const ordinaryFollowUp = Promise.withResolvers<CompletionRequest>();
+	let ordinaryRequests = 0;
+
+	await withFixture(
+		(req) => {
+			const prompt = userText(req);
+			if (prompt.includes("ordinary-turn")) {
+				if (ordinaryRequests++ === 0) {
+					firstStarted.resolve();
+					return releaseFirst.promise.then(() =>
+						callTool(req, "read", { path: "fixture.txt" }),
+					);
+				}
+				ordinaryFollowUp.resolve(req);
+				return answer(req, "ordinary done");
+			}
+			return answer(req, "other");
+		},
+		async (fixture) => {
+			await writeFile(join(fixture.cwd, "fixture.txt"), "ordinary fixture");
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Ordinary",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						await client.session.prompt({
+							sessionID: session.id,
+							text: "ordinary-turn",
+							delivery: "queue",
+						});
+						await withTimeout(
+							firstStarted.promise,
+							15_000,
+							"ordinary request did not start",
+						);
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "queued-follow",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						await client.session.inbox.cancel({
+							sessionID: session.id,
+							inboxID: inbox.id,
+						});
+						releaseFirst.resolve();
+						const followUp = await withTimeout(
+							ordinaryFollowUp.promise,
+							15_000,
+							"ordinary follow-up request did not start",
+						);
+						const names = followUp.tools?.map((tool) => tool.function.name);
+						expect(names).toContain("read");
+						expect(names).not.toContain(STRUCTURED_TOOL);
+						expect(followUp.tool_choice).not.toBe("required");
+					},
+				);
+			} finally {
+				releaseFirst.resolve();
 				abort.abort();
 				await scope.cleanup();
 			}

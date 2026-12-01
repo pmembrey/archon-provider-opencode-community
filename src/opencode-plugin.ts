@@ -153,23 +153,18 @@ export default {
 			if (turns.has(event.sessionID)) event.decision = { retry: false };
 		});
 		await ctx.session.hook("prompt", (event) => {
-			const tagged = event.metadata?.archonTurn === settings.token;
 			// OpenCode calls this hook when the prompt is queued, not when it is
-			// delivered. Keep a running turn's state until the queued prompt is
-			// actually used to build a request.
-			if (turns.has(event.sessionID)) {
-				let pending = queued.get(event.sessionID);
-				if (!pending) {
-					pending = [];
-					queued.set(event.sessionID, pending);
-				}
-				pending.push({
-					messageID: String(event.messageID),
-					tagged,
-				});
-			} else if (tagged) {
-				turns.set(event.sessionID, { submitted: false, transport: "pending" });
+			// delivered. Activation is deferred so queuing a tagged follow-up
+			// cannot change an ordinary or Archon turn that is already running.
+			let pending = queued.get(event.sessionID);
+			if (!pending) {
+				pending = [];
+				queued.set(event.sessionID, pending);
 			}
+			pending.push({
+				messageID: String(event.messageID),
+				tagged: event.metadata?.archonTurn === settings.token,
+			});
 		});
 		const schema = settings.schema;
 		if (schema) {
@@ -199,15 +194,25 @@ export default {
 		await ctx.session.hook("context", (event) => {
 			const pending = queued.get(event.sessionID);
 			if (pending) {
-				const index = pending.findIndex((entry) =>
-					event.messages.some(
-						(message) => String(message.id) === entry.messageID,
-					),
-				);
-				if (index >= 0) {
-					const [entry] = pending.splice(index, 1);
-					if (pending.length === 0) queued.delete(event.sessionID);
-					if (entry.tagged)
+				const delivered = pending
+					.map((entry, order) => ({
+						entry,
+						order,
+						position: event.messages.findIndex(
+							(message) => String(message.id) === entry.messageID,
+						),
+					}))
+					.filter(({ position }) => position >= 0)
+					.sort((a, b) => a.position - b.position || a.order - b.order);
+				if (delivered.length) {
+					// Steering can put several prompts in one request. Consume all of
+					// them; the last delivered prompt decides this turn.
+					const consumed = new Set(delivered.map(({ entry }) => entry));
+					const remaining = pending.filter((entry) => !consumed.has(entry));
+					if (remaining.length) queued.set(event.sessionID, remaining);
+					else queued.delete(event.sessionID);
+					const last = delivered[delivered.length - 1].entry;
+					if (last.tagged)
 						turns.set(event.sessionID, {
 							submitted: false,
 							transport: "pending",
