@@ -594,100 +594,6 @@ test("near-miss values that the strict formats forbid fail the turn", () => {
 		);
 });
 
-test("date-time bounds compare exactly, including epoch zero and sub-millisecond precision", () => {
-	const observe = (schema: Record<string, unknown>, at: string) => {
-		const turn = begin(schema);
-		for (const e of [
-			inputStart("out", "archon_submit_result"),
-			called("out", { at }),
-			success("out", "recorded"),
-		])
-			turn.accept(e);
-		return turn.accept(end())[0];
-	};
-	const bounded = (extra: Record<string, unknown>) => ({
-		type: "object",
-		properties: { at: { type: "string", format: "date-time", ...extra } },
-		required: ["at"],
-		additionalProperties: false,
-	});
-	for (const [extra, at, valid] of [
-		// Epoch zero is a real instant, not a missing comparison.
-		[{ formatMinimum: "1970-01-01T00:00:00Z" }, "1969-12-31T23:59:59Z", false],
-		[{ formatMinimum: "1970-01-01T00:00:00Z" }, "1970-01-01T00:00:00Z", true],
-		// Date truncates to milliseconds; the comparison must not.
-		[
-			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
-			"1970-01-01T00:00:00.000001Z",
-			false,
-		],
-		[
-			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
-			"1970-01-01T00:00:00.000002Z",
-			true,
-		],
-		[
-			{ formatMinimum: "1970-01-01T00:00:00.000002Z" },
-			"1970-01-01T00:00:00.0000021Z",
-			true,
-		],
-		// Offsets compare as instants, not as strings.
-		[
-			{ formatMinimum: "2026-01-01T00:00:00Z" },
-			"2026-01-01T08:00:00+08:00",
-			true,
-		],
-		[
-			{ formatMinimum: "2026-01-01T00:00:00Z" },
-			"2026-01-01T07:59:59+08:00",
-			false,
-		],
-		[
-			{
-				formatMinimum: "2026-01-01T00:00:00Z",
-				formatMaximum: "2026-12-31T23:59:59Z",
-			},
-			"2026-06-01T00:00:00Z",
-			true,
-		],
-		[
-			{
-				formatMinimum: "2026-01-01T00:00:00Z",
-				formatMaximum: "2026-12-31T23:59:59Z",
-			},
-			"2027-01-01T00:00:00Z",
-			false,
-		],
-		[{ formatMaximum: "2026-12-31T23:59:59Z" }, "2027-01-01T00:00:00Z", false],
-	] as const)
-		expect(observe(bounded(extra), at)).toMatchObject(
-			valid
-				? { type: "result", structuredOutput: { at } }
-				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
-		);
-	// The comparator also serves `time` bounds.
-	const timeSchema = {
-		type: "object",
-		properties: {
-			t: { type: "string", format: "time", formatMinimum: "12:00:00Z" },
-		},
-		required: ["t"],
-		additionalProperties: false,
-	};
-	const timeTurn = begin(timeSchema);
-	for (const e of [
-		inputStart("out", "archon_submit_result"),
-		called("out", { t: "11:59:59Z" }),
-		success("out", "recorded"),
-	])
-		timeTurn.accept(e);
-	expect(timeTurn.accept(end())[0]).toMatchObject({
-		type: "result",
-		isError: true,
-		failure: { class: "schema_unmet" },
-	});
-});
-
 test("the applicable JSON Schema test-suite format cases hold", () => {
 	// Cases from the official suite (validation/tests/format-date-time.json,
 	// format-time.json, format-uuid.json). Included groups are the assertion-mode ones
@@ -825,69 +731,24 @@ test("the applicable JSON Schema test-suite format cases hold", () => {
 	expect(cases).toHaveLength(100);
 });
 
-test("a leap second orders strictly between the preceding second and midnight", () => {
-	const observe = (schema: Record<string, unknown>, at: string) => {
-		const turn = begin(schema);
-		for (const e of [
-			inputStart("out", "archon_submit_result"),
-			called("out", { at }),
-			success("out", "recorded"),
-		])
-			turn.accept(e);
-		return turn.accept(end())[0];
-	};
-	const bounded = (extra: Record<string, unknown>) => ({
-		type: "object",
-		properties: { at: { type: "string", format: "date-time", ...extra } },
-		required: ["at"],
-		additionalProperties: false,
-	});
-	for (const [extra, at, valid] of [
-		// 23:59:60 is one second before midnight, not the same instant.
-		[{ formatMinimum: "2017-01-01T00:00:00Z" }, "2016-12-31T23:59:60Z", false],
-		[{ formatMinimum: "2017-01-01T00:00:00Z" }, "2017-01-01T00:00:00Z", true],
-		[
-			{ formatExclusiveMinimum: "2016-12-31T23:59:60Z" },
-			"2017-01-01T00:00:00Z",
-			true,
-		],
-		[
-			{ formatExclusiveMinimum: "2016-12-31T23:59:60Z" },
-			"2016-12-31T23:59:60.5Z",
-			true,
-		],
-		// A leap second's own fraction still orders.
-		[
-			{ formatMinimum: "2016-12-31T23:59:60.5Z" },
-			"2016-12-31T23:59:60.4Z",
-			false,
-		],
-		[
-			{ formatMinimum: "2016-12-31T23:59:60.5Z" },
-			"2016-12-31T23:59:60.51Z",
-			true,
-		],
-	] as const)
-		expect(observe(bounded(extra), at)).toMatchObject(
-			valid
-				? { type: "result", structuredOutput: { at } }
-				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
-		);
-});
-
-test("a malformed limit refuses the schema instead of disabling the constraint", () => {
-	const schema = (format: string, keyword: string, limit: string) => ({
-		type: "object",
-		properties: { at: { type: "string", format, [keyword]: limit } },
-		required: ["at"],
-	});
-	for (const [format, keyword, limit] of [
-		["date-time", "formatMinimum", "2026-01-01T00:00:00+0000"],
-		["date-time", "formatMaximum", "2026-01-01 00:00:00Z"],
-		["date-time", "formatExclusiveMinimum", "2026-13-01T00:00:00Z"],
-		["time", "formatMinimum", "25:00:00Z"],
-	] as const)
-		expect(() => compileOutputSchema(schema(format, keyword, limit))).toThrow(
-			new RegExp(`${keyword} .* is not a valid ${format}`, "u"),
-		);
+test("bound keywords this package does not support fail before inference", () => {
+	for (const keyword of [
+		"formatMinimum",
+		"formatMaximum",
+		"formatExclusiveMinimum",
+		"formatExclusiveMaximum",
+	])
+		expect(() =>
+			compileOutputSchema({
+				type: "object",
+				properties: {
+					at: {
+						type: "string",
+						format: "date-time",
+						[keyword]: "2026-01-01T00:00:00Z",
+					},
+				},
+				required: ["at"],
+			}),
+		).toThrow(new RegExp(`unknown keyword: "${keyword}"`, "u"));
 });

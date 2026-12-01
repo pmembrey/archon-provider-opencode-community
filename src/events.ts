@@ -322,163 +322,19 @@ function isTime(value: string) {
 	);
 }
 
-type Instant = {
-	/** Whole UTC seconds of the second containing this value. */
-	seconds: number;
-	/** 1 for the leap second itself, 0 for every ordinary value. */
-	leap: 0 | 1;
-	/** Fraction of that second, as written. */
-	fraction: string;
-};
-
-/**
- * An exact instant: whole UTC seconds, a leap-second marker, and the fraction as
- * written. `Date` keeps only milliseconds and its zero value is falsy, which is why the
- * library's comparator misses sub-millisecond bounds and treats 1970-01-01T00:00:00Z as
- * absent. The marker keeps 23:59:60 strictly between 23:59:59.999… and the following
- * midnight instead of collapsing into it.
- */
-function instantOf(value: string): Instant | undefined {
-	const dateTime = dateTimePattern.exec(value);
-	if (dateTime !== null) {
-		const [
-			,
-			year,
-			month,
-			day,
-			hour,
-			minute,
-			second,
-			fraction,
-			sign,
-			offsetHour,
-			offsetMinute,
-		] = dateTime;
-		const leap = second === "60";
-		return {
-			seconds: utcSeconds(
-				year,
-				month,
-				day,
-				hour,
-				minute,
-				leap ? 59 : Number(second),
-				sign,
-				offsetHour,
-				offsetMinute,
-			),
-			leap: leap ? 1 : 0,
-			fraction: fraction ?? "",
-		};
-	}
-	const time = timePattern.exec(value);
-	if (time !== null) {
-		const [, hour, minute, second, fraction, sign, offsetHour, offsetMinute] =
-			time;
-		const offset =
-			(sign === "-" ? -1 : 1) *
-			(Number(offsetHour ?? "0") * 60 + Number(offsetMinute ?? "0"));
-		return {
-			seconds:
-				Number(hour) * 3600 +
-				Number(minute) * 60 +
-				Number(second) -
-				offset * 60,
-			leap: 0,
-			fraction: fraction ?? "",
-		};
-	}
-	return undefined;
-}
-
-/** Order two validated date-time or time strings exactly, at their written precision. */
-function compareInstants(left: string, right: string) {
-	const a = instantOf(left);
-	const b = instantOf(right);
-	if (a === undefined || b === undefined) return 0;
-	if (a.seconds !== b.seconds) return a.seconds < b.seconds ? -1 : 1;
-	if (a.leap !== b.leap) return a.leap < b.leap ? -1 : 1;
-	const width = Math.max(a.fraction.length, b.fraction.length);
-	const x = a.fraction.padEnd(width, "0");
-	const y = b.fraction.padEnd(width, "0");
-	if (x === y) return 0;
-	return x < y ? -1 : 1;
-}
-
 // JSON Schema §7.3.5 (2020-12) and draft-07 define `uuid` as a bare UUID; the URN
 // form is a different identifier and is not this format.
 const uuidPattern =
 	/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/**
- * Register a format this package validates itself, including its comparator so Ajv's
- * `formatMinimum`/`formatMaximum`/`formatExclusive*` keywords order values exactly.
- */
+/** Register a format this package validates itself. */
 function registerStrictFormat(
 	validator: InstanceType<typeof Ajv>,
 	name: string,
 	validate: (value: string) => boolean,
-	compare: (left: string, right: string) => number,
 ) {
-	const format: FormatDefinition<string> = {
-		type: "string",
-		validate,
-		compare,
-	};
+	const format: FormatDefinition<string> = { type: "string", validate };
 	validator.addFormat(name, format);
-}
-
-const formatLimitKeywords = [
-	"formatMaximum",
-	"formatMinimum",
-	"formatExclusiveMaximum",
-	"formatExclusiveMinimum",
-] as const;
-
-/** Validators for the formats whose limits this package orders itself. */
-const strictValidators: Readonly<
-	Record<string, ((value: string) => boolean) | undefined>
-> = {
-	"date-time": isDateTime,
-	time: isTime,
-};
-
-/**
- * Reject a limit the comparator could not read, before any request is sent: a typo
- * like `2026-01-01T00:00:00+0000` would otherwise compare as equal to everything and
- * silently disable the constraint. Objects are left alone because `$data` limits are
- * resolved per instance.
- */
-function assertFormatLimits(node: unknown) {
-	if (node === null || typeof node !== "object") return;
-	if (Array.isArray(node)) {
-		for (const item of node) assertFormatLimits(item);
-		return;
-	}
-	const schema = node as Record<string, unknown>;
-	const validate =
-		typeof schema.format === "string"
-			? strictValidators[schema.format]
-			: undefined;
-	if (validate !== undefined) {
-		for (const keyword of formatLimitKeywords) {
-			const limit = schema[keyword];
-			if (limit === undefined || (typeof limit === "object" && limit !== null))
-				continue;
-			if (typeof limit !== "string" || !validate(limit))
-				throw new Error(
-					`${keyword} ${JSON.stringify(limit)} is not a valid ${schema.format}`,
-				);
-		}
-	}
-	for (const [key, value] of Object.entries(schema))
-		if (
-			key !== "const" &&
-			key !== "enum" &&
-			key !== "default" &&
-			key !== "examples"
-		)
-			assertFormatLimits(value);
 }
 
 export function compileOutputSchema(
@@ -501,16 +357,18 @@ export function compileOutputSchema(
 	// Archon schemas constrain strings with `format`; without ajv-formats the strict
 	// validator cannot compile them at all ("unknown format"). Unknown formats still
 	// fail compilation on purpose: a schema this process cannot enforce must not run.
-	addFormats(validator);
+	// The optional bound keywords (`formatMinimum`, `formatMaximum` and the exclusive
+	// forms) are not supported: a schema that asks for one must fail here, before
+	// inference, rather than run with a constraint this package cannot honour.
+	addFormats(validator, { keywords: false });
 	// ajv-formats is looser than the specs these schemas name: its `date-time` accepts
 	// an offset without the colon (`+08`, `+0800`) where RFC 3339 §5.6 requires
 	// `±hh:mm`, and its `uuid` accepts a `urn:uuid:` prefix where JSON Schema §7.3.5
 	// defines a bare UUID. Dates and times are validated here; only the comparator is
 	// taken from the library so `formatMinimum`/`formatMaximum` keep working.
-	registerStrictFormat(validator, "date-time", isDateTime, compareInstants);
-	registerStrictFormat(validator, "time", isTime, compareInstants);
+	registerStrictFormat(validator, "date-time", isDateTime);
+	registerStrictFormat(validator, "time", isTime);
 	validator.addFormat("uuid", uuidPattern);
-	assertFormatLimits(schema);
 	return validator.compile(schema);
 }
 

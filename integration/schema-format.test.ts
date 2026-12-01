@@ -11,30 +11,6 @@ const schema = {
 	additionalProperties: false,
 };
 const at = "2026-12-01T15:00:00Z";
-const boundedSchema = {
-	type: "object",
-	properties: {
-		at: {
-			type: "string",
-			format: "date-time",
-			formatMinimum: "2026-01-01T00:00:00Z",
-		},
-	},
-	required: ["at"],
-	additionalProperties: false,
-};
-const midnightSchema = {
-	type: "object",
-	properties: {
-		at: {
-			type: "string",
-			format: "date-time",
-			formatMinimum: "2017-01-01T00:00:00Z",
-		},
-	},
-	required: ["at"],
-	additionalProperties: false,
-};
 const uuidSchema = {
 	$schema: "https://json-schema.org/draft/2020-12/schema",
 	type: "object",
@@ -90,17 +66,6 @@ test("submissions that violate a string format fail the turn instead of passing 
 			{ at: "2024-02-15T23:59:60Z" },
 		],
 		[
-			"a value before the minimum",
-			boundedSchema,
-			{ at: "2025-12-31T23:59:59Z" },
-		],
-		// 23:59:60 is one second before midnight, so it is below that minimum.
-		[
-			"a leap second below midnight",
-			midnightSchema,
-			{ at: "2016-12-31T23:59:60Z" },
-		],
-		[
 			"a UUID URN",
 			uuidSchema,
 			{ id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000" },
@@ -132,4 +97,44 @@ test("submissions that violate a string format fail the turn instead of passing 
 			},
 		);
 	}
+}, 30000);
+
+test("an unsupported bound keyword fails the turn before inference", async () => {
+	let requests = 0;
+	await withFixture(
+		(req) => {
+			requests++;
+			return answer(req, "unreachable");
+		},
+		async (f) => {
+			const { client } = await f.connect();
+			const chunks = await Array.fromAsync(
+				client.sendQuery("Submit the timestamp.", f.cwd, undefined, {
+					model: "fixture/org/model",
+					outputFormat: {
+						type: "json_schema",
+						schema: {
+							type: "object",
+							properties: {
+								at: {
+									type: "string",
+									format: "date-time",
+									formatMinimum: "2026-01-01T00:00:00Z",
+								},
+							},
+							required: ["at"],
+						},
+					},
+				}),
+			);
+			expect(chunks.at(-1)).toEqual({ type: "settled" });
+			expect(chunks.at(-2)).toMatchObject({
+				type: "result",
+				isError: true,
+				failure: { class: "misconfigured" },
+				errors: [expect.stringContaining("formatMinimum")],
+			});
+			expect(requests).toBe(0);
+		},
+	);
 }, 30000);
