@@ -85,6 +85,9 @@ Before changing stateful runtime/plugin behavior:
   input. It does not run after failure or interruption. Retire active state
   there, and also from terminal execution events; preserve queued prompts for
   delivery.
+- Remove the matching pending entry on `session.inbox.cancelled`, and clear
+  both active and queued state on `session.deleted`. A long-lived service
+  otherwise leaks entries for prompts that never produce a request.
 - A completed structured turn must not leave its submitted state behind.
   Later `session.synthetic` or operator work in the same session gets ordinary
   tools, not the "finish the turn" instruction.

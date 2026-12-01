@@ -265,12 +265,27 @@ export default {
 				for await (const event of ctx.event.subscribe({
 					signal: lifecycle.signal,
 				})) {
-					if (
-						event.type === "session.execution.succeeded" ||
-						event.type === "session.execution.failed" ||
-						event.type === "session.execution.interrupted"
-					)
-						turns.delete(event.data.sessionID);
+					switch (event.type) {
+						case "session.execution.succeeded":
+						case "session.execution.failed":
+						case "session.execution.interrupted":
+							turns.delete(event.data.sessionID);
+							break;
+						case "session.inbox.cancelled": {
+							const pending = queued.get(event.data.sessionID);
+							if (!pending) break;
+							const remaining = pending.filter(
+								(entry) => entry.messageID !== String(event.data.inboxID),
+							);
+							if (remaining.length) queued.set(event.data.sessionID, remaining);
+							else queued.delete(event.data.sessionID);
+							break;
+						}
+						case "session.deleted":
+							turns.delete(event.data.sessionID);
+							queued.delete(event.data.sessionID);
+							break;
+					}
 				}
 			} catch {
 				// Plugin teardown or a closed event stream.
