@@ -4,6 +4,7 @@ import type {
 	SessionInboxItem,
 	V2Event,
 } from "@opencode/client";
+import { STRUCTURED_TOOL } from "../src/constants";
 import {
 	aggregateUsage,
 	compileOutputSchema,
@@ -418,11 +419,70 @@ test("an unrecorded second delivery fails closed and says its origin is unknown"
 	});
 });
 
-test("OpenCode's own synthetic, compaction and move deliveries keep the turn open", () => {
+const childCreated = (id: string, parent = sessionID) =>
+	event("session.created", {
+		sessionID: id,
+		parentID: parent,
+		projectID: "project",
+		location: { directory: "/work" },
+		slug: "child",
+		version: "2.4.3",
+	});
+const childReport = (id: string, childID: string, source = "subagent") =>
+	enqueue(id, {
+		type: "synthetic",
+		payload: {
+			text: `<background-result kind="subagent" sessionID="${childID}">done</background-result>`,
+			description: "child task",
+			metadata: { source, childID, state: "completed" },
+		},
+		delivery: "steer",
+	});
+
+test("a report from a child session this turn started keeps the turn open", () => {
 	const turn = begin();
+	turn.accept(childCreated("child-1"));
+	turn.accept(childReport("report", "child-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after the child report", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after the child report" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		sessionId: sessionID,
+		text: "after the child report",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a synthetic naming a child this turn did not start fails as unverified", () => {
+	const turn = begin();
+	turn.accept(childCreated("child-of-another-parent", "another-parent"));
+	turn.accept(childReport("report", "child-of-another-parent"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
+		],
+	});
+	const unrecorded = begin();
+	expect(unrecorded.accept(deliver("unknown-child"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox unknown-child, origin: unrecorded)",
+		],
+	});
+});
+
+test("an unattributed synthetic, compaction or move delivery ends the turn", () => {
 	for (const [id, item] of [
 		[
-			"continuation",
+			"synthetic",
 			{ type: "synthetic", payload: { text: "continue" }, delivery: "steer" },
 		],
 		["compact", { type: "compaction", payload: {}, delivery: "queue" }],
@@ -435,21 +495,40 @@ test("OpenCode's own synthetic, compaction and move deliveries keep the turn ope
 			},
 		],
 	] as const) {
+		const turn = begin();
 		turn.accept(enqueue(id, item as SessionInboxItem));
-		expect(turn.accept(deliver(id))).toEqual([]);
-		expect(turn.done).toBe(false);
+		expect(turn.accept(deliver(id))[0]).toMatchObject({
+			type: "result",
+			isError: true,
+			errors: [
+				`OpenCode delivered another inbox item during this turn (inbox ${id}, type: ${item.type}, origin: unattributed)`,
+			],
+		});
+		expect(turn.done).toBe(true);
 	}
-	turn.accept(start("continued"));
-	expect(turn.accept(text("after continuation", "continued"))).toEqual([
-		{ type: "agent_message_chunk", text: "after continuation" },
-	]);
-	const chunks = turn.accept(end());
-	expect(chunks.at(-1)).toMatchObject({
+});
+
+test("the first successful structured submission stays final", () => {
+	const schema = {
+		type: "object",
+		properties: { answer: { type: "integer" } },
+		required: ["answer"],
+		additionalProperties: false,
+	};
+	const turn = begin(schema);
+	for (const [id, input] of [
+		["out-first", { answer: 1 }],
+		["out-retry", { answer: 2 }],
+	] as const) {
+		turn.accept(inputStart(id, STRUCTURED_TOOL));
+		turn.accept(called(id, input));
+		turn.accept(success(id, "recorded"));
+	}
+	expect(turn.accept(end())[0]).toMatchObject({
 		type: "result",
-		sessionId: sessionID,
-		text: "after continuation",
+		structuredOutput: { answer: 1 },
 	});
-	expect(chunks.at(-1)).not.toHaveProperty("failure");
+	expect(turn.accept(end())).toEqual([]);
 });
 
 test("a prompt tagged with this turn's token is the plugin's own retry and is accepted", () => {
@@ -472,16 +551,11 @@ test("a prompt tagged with this turn's token is the plugin's own retry and is ac
 	expect(turn.done).toBe(false);
 });
 
-test("an untagged user item still fails after an accepted continuation", () => {
+test("an untagged user item still fails after an accepted child report", () => {
 	const turn = begin();
-	turn.accept(
-		enqueue("continuation", {
-			type: "synthetic",
-			payload: { text: "continue" },
-			delivery: "steer",
-		}),
-	);
-	expect(turn.accept(deliver("continuation"))).toEqual([]);
+	turn.accept(childCreated("child-1"));
+	turn.accept(childReport("report", "child-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
 	turn.accept(
 		enqueue("foreign", {
 			type: "user",

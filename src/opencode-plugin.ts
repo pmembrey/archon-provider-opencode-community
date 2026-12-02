@@ -305,12 +305,16 @@ export default {
 					if (remaining.length) queued.set(event.sessionID, remaining);
 					else queued.delete(event.sessionID);
 					const last = delivered[delivered.length - 1].entry;
-					if (last.tagged)
+					if (last.tagged) {
+						// A tagged retry can be delivered while the turn is still finishing.
+						// Keep a submitted result final: Archon already holds that answer,
+						// so reopening the tool would let a second one replace it.
+						const previous = turns.get(event.sessionID);
 						turns.set(event.sessionID, {
-							submitted: false,
+							submitted: previous?.submitted ?? false,
 							transport: "pending",
 						});
-					else turns.delete(event.sessionID);
+					} else turns.delete(event.sessionID);
 				}
 			}
 			const state = turns.get(event.sessionID);

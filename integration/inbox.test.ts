@@ -40,35 +40,65 @@ async function withTimeout<T>(
 	}
 }
 
-// A long tool-using turn: the model reads a file, then submits its result.
-// While the tool call is in flight, OpenCode enqueues its own continuation into
-// the same session and delivers it before the execution settles. The turn must
-// keep observing and must not report a foreign inbox item.
-test("a continuation OpenCode enqueues mid-turn does not end the turn", async () => {
-	const toolStarted = Promise.withResolvers<void>();
-	const releaseTool = Promise.withResolvers<void>();
-	let requests = 0;
+function isChildRequest(req: CompletionRequest) {
+	return JSON.stringify(req.messages).includes(
+		"You are a subagent spawned by another session",
+	);
+}
 
+function subagentInput(tool: NonNullable<CompletionRequest["tools"]>[number]) {
+	const properties = tool.function.parameters.properties as
+		| Record<string, unknown>
+		| undefined;
+	return properties && "agent" in properties
+		? {
+				agent: "explore",
+				description: "review the change",
+				prompt: "read note.txt",
+			}
+		: {
+				subagent_type: "explore",
+				description: "review the change",
+				prompt: "read note.txt",
+			};
+}
+
+// A long tool-using structured turn: the model starts a child agent, then runs a
+// shell command that keeps the turn open while the child finishes. OpenCode
+// enqueues the child report as a synthetic item and delivers it before the
+// execution settles. The turn must keep observing and fail only for items it
+// cannot attribute.
+test("a native child report delivered mid-turn does not end the turn", async () => {
+	let requests = 0;
+	let submitted = false;
 	await withFixture(
 		(req: CompletionRequest) => {
-			const prompt = JSON.stringify(
-				req.messages.filter((m) => m.role === "user").at(-1)?.content ?? "",
-			);
+			if (isChildRequest(req)) return answer(req, "the change looks good");
 			requests++;
-			if (prompt.includes("review the change") && requests === 1) {
-				toolStarted.resolve();
-				return releaseTool.promise.then(() =>
-					callTool(req, "read", { path: "note.txt" }, "read-note"),
+			if (requests === 1) {
+				const tool = req.tools?.find(
+					(t) => t.function.name === "subagent" || t.function.name === "task",
 				);
+				if (!tool) throw new Error("the fixture model has no subagent tool");
+				return callTool(req, tool.function.name, subagentInput(tool), "spawn");
 			}
 			if (requests === 2)
 				return callTool(
 					req,
-					STRUCTURED_TOOL,
-					{ value: "reviewed" },
-					"submit-result",
+					"shell",
+					{ command: "sleep 2", description: "hold the turn" },
+					"hold",
 				);
-			return answer(req, "done");
+			// Submit once. The plugin removes the result tool after a submission, so
+			// repeating the call would be rejected as unavailable.
+			if (submitted) return answer(req, "done");
+			submitted = true;
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "reviewed" },
+				"submit-result",
+			);
 		},
 		async (fixture) => {
 			await writeFile(join(fixture.cwd, "note.txt"), "the change under review");
@@ -86,7 +116,7 @@ test("a continuation OpenCode enqueues mid-turn does not end the turn", async ()
 					async (client) => {
 						await scope.verifyScope(client, fixture.cwd);
 						const session = await client.session.create({
-							title: "Continuation",
+							title: "Child report",
 							location: { directory: fixture.cwd },
 							model,
 						});
@@ -98,7 +128,7 @@ test("a continuation OpenCode enqueues mid-turn does not end the turn", async ()
 							throw new Error("OpenCode event stream failed to connect");
 						const inbox = await client.session.prompt({
 							sessionID: session.id,
-							text: "review the change",
+							text: "review the change and delegate the file scan",
 							delivery: "queue",
 							metadata: scope.metadata,
 						});
@@ -107,18 +137,10 @@ test("a continuation OpenCode enqueues mid-turn does not end the turn", async ()
 								? scope.metadata.archonTurn
 								: undefined;
 						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
-						await withTimeout(
-							toolStarted.promise,
-							15_000,
-							"the model did not start its tool call",
-						);
-						const continuation = await client.session.synthetic({
-							sessionID: session.id,
-							text: "OpenCode's own continuation",
-							delivery: "steer",
-						});
-						releaseTool.resolve();
 						const chunks: MessageChunk[] = [];
+						let childSession: string | undefined;
+						let childReportID: string | undefined;
+						let childReportMetadata: Record<string, unknown> | undefined;
 						let deliveredMidTurn = false;
 						while (!turn.done) {
 							const event = await withTimeout(
@@ -127,27 +149,47 @@ test("a continuation OpenCode enqueues mid-turn does not end the turn", async ()
 								"the turn did not finish",
 							);
 							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.created" &&
+								value.data.parentID === session.id
+							)
+								childSession = String(value.data.sessionID);
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic"
+							) {
+								const metadata = value.data.item.payload.metadata;
+								if (metadata?.source === "subagent") {
+									childReportID = String(value.data.inboxID);
+									childReportMetadata = metadata;
+								}
+							}
 							const wasDone = turn.done;
 							if (
-								event.value.type === "session.inbox.delivered" &&
-								event.value.data.inboxID === continuation.id
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === childReportID
 							)
 								deliveredMidTurn = !wasDone;
-							chunks.push(...turn.accept(event.value));
+							chunks.push(...turn.accept(value));
 						}
 						const result = chunks.at(-1);
 						if (result?.type !== "result")
 							throw new Error("Missing terminal result");
+						expect(childSession).toBeDefined();
+						expect(childReportMetadata).toMatchObject({
+							source: "subagent",
+							childID: childSession,
+							state: "completed",
+						});
 						expect(deliveredMidTurn).toBe(true);
 						expect(result.failure).toBeUndefined();
 						expect(result.isError).toBeUndefined();
-						expect(result.structuredOutput).toEqual({
-							value: "reviewed",
-						});
+						expect(result.structuredOutput).toEqual({ value: "reviewed" });
 					},
 				);
 			} finally {
-				releaseTool.resolve();
 				abort.abort();
 				await scope.cleanup();
 			}

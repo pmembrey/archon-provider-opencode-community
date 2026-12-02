@@ -367,17 +367,22 @@ for (const tagged of [false, true]) {
 							);
 							await observer.stop();
 							const names = followUp.tools?.map((tool) => tool.function.name);
-							expect(names).toContain("read");
 							if (tagged) {
-								expect(names).toContain(STRUCTURED_TOOL);
-								expect(followUp.tool_choice).toBe("required");
+								// The first result already submitted. A tagged retry delivered
+								// mid-turn must not reopen the result tool or replace it.
+								expect(names).toEqual([]);
+								expect(followUp.tool_choice).not.toBe("required");
+								expect(JSON.stringify(followUp.messages)).toContain(
+									"final result has been submitted",
+								);
 							} else {
+								expect(names).toContain("read");
 								expect(names).not.toContain(STRUCTURED_TOOL);
 								expect(followUp.tool_choice).not.toBe("required");
+								expect(JSON.stringify(followUp.messages)).not.toContain(
+									"final result has been submitted",
+								);
 							}
-							expect(JSON.stringify(followUp.messages)).not.toContain(
-								"final result has been submitted",
-							);
 						},
 					);
 				} finally {

@@ -424,29 +424,43 @@ type Step = {
 	pending: Map<string, Block>;
 };
 
-// Only user prompts can arrive from another client. Synthetic, compaction and
-// move items are enqueued by OpenCode itself while a turn is running.
-function inboxItemOrigin(
+// Another client can only send a user prompt. OpenCode-authored synthetics are
+// accepted only when they report a child session this turn actually started.
+function inboxItemInfo(
 	item: SessionInboxItem,
 	ownTurnToken: string | undefined,
-): "internal" | "own" | "another client" {
-	if (item.type !== "user") return "internal";
-	const metadata = item.payload.metadata;
-	const tagged =
-		ownTurnToken !== undefined &&
-		metadata !== null &&
-		typeof metadata === "object" &&
-		metadata.archonTurn === ownTurnToken;
-	return tagged ? "own" : "another client";
+): { type: SessionInboxItem["type"]; own: boolean; childID?: string } {
+	if (item.type === "user") {
+		const metadata = item.payload.metadata;
+		const own =
+			ownTurnToken !== undefined &&
+			metadata !== null &&
+			typeof metadata === "object" &&
+			metadata.archonTurn === ownTurnToken;
+		return { type: item.type, own };
+	}
+	if (item.type === "synthetic") {
+		const metadata = item.payload.metadata;
+		const childID =
+			metadata !== null &&
+			typeof metadata === "object" &&
+			metadata.source === "subagent" &&
+			typeof metadata.childID === "string"
+				? metadata.childID
+				: undefined;
+		return { type: item.type, own: false, childID };
+	}
+	return { type: item.type, own: false };
 }
 
 export class ObservedTurn {
 	private readonly steps = new Map<string, Step>();
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
+	private readonly childSessions = new Set<string>();
 	private readonly inboxItems = new Map<
 		string,
-		{ type: SessionInboxItem["type"]; origin: string }
+		ReturnType<typeof inboxItemInfo>
 	>();
 	private readonly text: string[] = [];
 	private readonly validate?: ValidateFunction;
@@ -474,11 +488,21 @@ export class ObservedTurn {
 			this.done ||
 			!("data" in event) ||
 			event.data === null ||
-			typeof event.data !== "object" ||
-			!("sessionID" in event.data) ||
-			event.data.sessionID !== this.sessionId
+			typeof event.data !== "object"
 		)
 			return [];
+		const data = event.data;
+		// A subagent reports back through a synthetic item that names its child
+		// session. Remember children this turn started so the report is attributable.
+		if (event.type === "session.created" || event.type === "session.forked") {
+			if (
+				"parentID" in data &&
+				data.parentID === this.sessionId &&
+				"sessionID" in data
+			)
+				this.childSessions.add(String(data.sessionID));
+		}
+		if (!("sessionID" in data) || data.sessionID !== this.sessionId) return [];
 		// Durable events may be replayed. Live token deltas never reach Archon's whole-block stream.
 		if ("durable" in event) {
 			if (this.seenEvents.has(event.id)) return [];
@@ -489,10 +513,7 @@ export class ObservedTurn {
 				const { inboxID, item } = event.data;
 				if (inboxID === this.inboxId) this.submitted = true;
 				else
-					this.inboxItems.set(inboxID, {
-						type: item.type,
-						origin: inboxItemOrigin(item, this.ownTurnToken),
-					});
+					this.inboxItems.set(inboxID, inboxItemInfo(item, this.ownTurnToken));
 				return [];
 			}
 			case "session.execution.started":
@@ -509,15 +530,23 @@ export class ObservedTurn {
 					return [];
 				}
 				const item = this.inboxItems.get(inboxID);
-				// OpenCode enqueues its own synthetic continuations and compactions
-				// during a running turn, and the plugin may resubmit its own tagged
-				// prompt. Only an item enqueued by another client invalidates this turn.
-				if (item && item.origin !== "another client") return [];
+				// Accept only a prompt this turn tagged itself or a report from a child
+				// session this turn started. An untagged synthetic, a compaction or a
+				// prompt from another client invalidates the turn.
+				if (item?.own) return [];
+				if (item?.childID && this.childSessions.has(item.childID)) return [];
+				const origin = !item
+					? "unrecorded"
+					: item.childID
+						? "unverified child report"
+						: item.type === "user"
+							? "another client"
+							: "unattributed";
 				return this.close({
 					class: "unknown",
 					evidence: item
-						? `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, type: ${item.type}, origin: ${item.origin})`
-						: `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, origin: unrecorded)`,
+						? `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, type: ${item.type}, origin: ${origin})`
+						: `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, origin: ${origin})`,
 				});
 			}
 			case "session.inbox.cancelled":
@@ -674,7 +703,12 @@ export class ObservedTurn {
 				exitCode,
 			);
 		}
-		if (this.validate && tool.name === STRUCTURED_TOOL)
+		// A retry accepted mid-turn must not replace the result Archon already has.
+		if (
+			this.validate &&
+			tool.name === STRUCTURED_TOOL &&
+			this.structured === undefined
+		)
 			this.structured = tool.input;
 		return closeTool(tool, "completed", content, exitCode);
 	}
