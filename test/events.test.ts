@@ -645,12 +645,41 @@ test("a shell.created from another call is not attributed", () => {
 	});
 });
 
-test("a shell.created without a call ID is attributed by session", () => {
+test("a shell.created without a call ID is attributed while execute is open", () => {
 	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
 	turn.accept(shellStarted("sh-legacy"));
 	turn.accept(shellReport("report", "sh-legacy"));
 	expect(turn.accept(deliver("report"))).toEqual([]);
 	expect(turn.done).toBe(false);
+});
+
+test("a shell.created without a call ID before prompt delivery is not attributed", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	turn.accept(shellStarted("sh-early"));
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(shellReport("report", "sh-early"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a shell.created without a call ID needs an open execute call", () => {
+	const turn = begin();
+	turn.accept(shellStarted("sh-idle"));
+	turn.accept(shellReport("report", "sh-idle"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
 });
 
 test("a shell.created for a different session is not attributed", () => {

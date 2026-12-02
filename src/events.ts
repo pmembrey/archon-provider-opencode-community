@@ -545,16 +545,20 @@ export class ObservedTurn {
 			return [];
 		const data = event.data;
 		// A background shell reports its result through a synthetic item. The shell
-		// itself is announced before it runs: 2.4 names the call that produced it,
-		// 2.3 only names the session, so that version falls back to session scope.
+		// itself is announced before it runs, and only a shell announced after this
+		// turn's prompt can contribute to it.
 		if (event.type === "shell.created") {
 			const shell = shellCreated(data);
-			if (
-				shell &&
-				shell.sessionID === this.sessionId &&
-				(shell.callID === undefined || this.toolCallIDs.has(shell.callID))
-			)
-				this.backgroundShells.add(shell.id);
+			if (shell && shell.sessionID === this.sessionId && this.delivered) {
+				if (shell.callID !== undefined) {
+					if (this.toolCallIDs.has(shell.callID))
+						this.backgroundShells.add(shell.id);
+				} else if (this.hasOpenTool("execute")) {
+					// 2.3 names only the session. A Code Mode shell is announced while
+					// its execute call is still open; nothing else can be attributed.
+					this.backgroundShells.add(shell.id);
+				}
+			}
 			return [];
 		}
 		// A subagent reports back through a synthetic item that names its child
@@ -739,6 +743,13 @@ export class ObservedTurn {
 			default:
 				return [];
 		}
+	}
+
+	private hasOpenTool(name: string): boolean {
+		for (const step of this.steps.values())
+			for (const tool of step.tools.values())
+				if (!tool.closed && tool.name === name) return true;
+		return false;
 	}
 
 	private missingTool(): MessageChunk[] {

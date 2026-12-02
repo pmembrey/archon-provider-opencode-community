@@ -723,8 +723,9 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 								: undefined;
 						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
 						const chunks: MessageChunk[] = [];
-						const createdCalls: (string | undefined)[] = [];
+						const createdShells: { id?: string; callID?: string }[] = [];
 						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
 						let deliveredMidTurn = false;
 						while (!turn.done) {
 							const event = await withTimeout(
@@ -744,15 +745,20 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 									}
 								).info;
 								if (info?.metadata?.sessionID === session.id)
-									createdCalls.push(info.metadata.callID);
+									createdShells.push({
+										id: info.id,
+										callID: info.metadata.callID,
+									});
 							}
 							if (
 								value.type === "session.inbox.enqueued" &&
 								value.data.sessionID === session.id &&
 								value.data.item.type === "synthetic" &&
 								value.data.item.payload.metadata?.source === "shell"
-							)
+							) {
 								shellReportID = value.data.inboxID;
+								shellReportMetadata = value.data.item.payload.metadata;
+							}
 							const wasDone = turn.done;
 							if (
 								value.type === "session.inbox.delivered" &&
@@ -764,7 +770,14 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 						const result = chunks.at(-1);
 						if (result?.type !== "result")
 							throw new Error("Missing terminal result");
-						expect(createdCalls).toContain("code-mode-shell");
+						// The created shell must be the one the report names. 2.4.3 also
+						// names the enclosing call; 2.3.2 leaves the call ID undefined.
+						const created = createdShells.find(
+							(shell) => shell.id === shellReportMetadata?.shellID,
+						);
+						expect(created).toBeDefined();
+						if (created?.callID !== undefined)
+							expect(created.callID).toBe("code-mode-shell");
 						expect(deliveredMidTurn).toBe(true);
 						expect(result.failure).toBeUndefined();
 						expect(result.isError).toBeUndefined();
