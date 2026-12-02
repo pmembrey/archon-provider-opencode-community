@@ -670,25 +670,7 @@ export class ObservedTurn {
 				const tool = step.tools.get(event.data.id);
 				if (!tool) return this.missingTool();
 				tool.input = event.data.input;
-				// A resumed parent reuses an existing child by session ID instead of
-				// creating or forking one, so the tool call is the only child evidence.
-				if (SUBAGENT_TOOL_NAMES.has(tool.name)) {
-					const childID = childSessionID(event.data.input);
-					if (childID) this.childSessions.add(childID);
-				}
 				return announce(tool);
-			}
-			case "session.tool.progress": {
-				const tool = step.tools.get(event.data.id);
-				const childID = event.data.metadata.sessionID;
-				if (
-					tool &&
-					SUBAGENT_TOOL_NAMES.has(tool.name) &&
-					typeof childID === "string" &&
-					childID
-				)
-					this.childSessions.add(childID);
-				return [];
 			}
 			case "session.tool.success":
 			case "session.tool.failed":
@@ -728,6 +710,16 @@ export class ObservedTurn {
 				output,
 				exitCode,
 			);
+		}
+		// A resumed parent reuses an existing child by session ID instead of creating
+		// or forking one. Only a successful call confirms that the child is live for
+		// this turn; a rejected follow-up must not attribute a delayed old report.
+		if (
+			event.type === "session.tool.success" &&
+			SUBAGENT_TOOL_NAMES.has(tool.name)
+		) {
+			const childID = childSessionID(event.data.metadata);
+			if (childID) this.childSessions.add(childID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (
