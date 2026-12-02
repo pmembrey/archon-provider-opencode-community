@@ -4,73 +4,156 @@ set -eu
 state=${FAKE_GH_STATE:?}
 log="$state/log"
 printf '%s\n' "$*" >> "$log"
+
+# Replace an asset entry so a clobber leaves a realistic, duplicate-free list.
+replace_asset() {
+	name=$1
+	mkdir -p "$state/assets"
+	if [ -f "$state/assets.list" ]; then
+		grep -Fxv "$name" "$state/assets.list" > "$state/assets.list.tmp" || true
+		mv "$state/assets.list.tmp" "$state/assets.list"
+	fi
+	printf '%s\n' "$name" >> "$state/assets.list"
+}
+
+command=$1
 shift
-sub=$1
-shift
-tag=$1
-shift
-case "$sub" in
-  view)
-    [ -f "$state/release" ] || exit 1
-    if [ "${1:-}" = "--json" ]; then
-      field=$2
-      case "$field" in
-        isDraft) cat "$state/draft" ;;
-        assets)
-          if [ -f "$state/assets.list" ]; then
-            cat "$state/assets.list"
-          fi
-          ;;
-      esac
-    fi
-    ;;
-  download)
-    pattern=""
-    dir=""
+
+case "$command" in
+  api)
+    include=0
+    filter=
+    endpoint=
     while [ $# -gt 0 ]; do
       case "$1" in
-        --pattern) pattern=$2; shift 2 ;;
-        --dir) dir=$2; shift 2 ;;
-        --clobber) shift ;;
-        *) shift ;;
+        -i|--include) include=1; shift ;;
+        --jq) filter=$2; shift 2 ;;
+        *) endpoint=$1; shift ;;
       esac
     done
-    mkdir -p "$dir"
-    cp "$state/assets/$pattern" "$dir/$pattern"
-    ;;
-  upload)
-    for arg in "$@"; do
-      case "$arg" in
-        --clobber) ;;
-        *)
-          mkdir -p "$state/assets"
-          cp "$arg" "$state/assets/$(basename "$arg")"
-          printf '%s\n' "$(basename "$arg")" >> "$state/assets.list"
-          printf 'upload %s\n' "$(basename "$arg")" >> "$log"
-          ;;
-      esac
-    done
-    ;;
-  create)
-    printf 'create %s\n' "$tag" >> "$log"
-    : > "$state/release"
-    printf 'false\n' > "$state/draft"
-    for arg in "$@"; do
-      case "$arg" in
-        --*) ;;
-        *)
-          if [ -f "$arg" ]; then
-            mkdir -p "$state/assets"
-            cp "$arg" "$state/assets/$(basename "$arg")"
-            printf '%s\n' "$(basename "$arg")" >> "$state/assets.list"
-          fi
-          ;;
-      esac
-    done
-    ;;
-  edit)
-    if [ "${1:-}" = "--draft=false" ]; then
-      printf 'false\n' > "$state/draft"
+    case "$endpoint" in
+      repos/*/releases/tags/*) ;;
+      *)
+        echo "fake-gh: unsupported endpoint $endpoint" >&2
+        exit 1
+        ;;
+    esac
+    if [ "$include" -eq 1 ]; then
+      if [ -f "$state/lookup.fail" ]; then
+        echo "fake-gh: unable to reach api.github.com" >&2
+        exit 1
+      fi
+      if [ ! -f "$state/release" ]; then
+        printf 'HTTP/2.0 404 Not Found\n\n{"message":"Not Found"}\n'
+        exit 1
+      fi
+      printf 'HTTP/2.0 200 OK\n\n{"draft":%s}\n' "$(tr -d '\n' < "$state/draft")"
+      exit 0
     fi
+    [ -f "$state/release" ] || {
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    }
+    case "$filter" in
+      '.draft')
+        if [ -f "$state/draft.fail" ]; then
+          echo "gh: Server Error (HTTP 500)" >&2
+          exit 1
+        fi
+        cat "$state/draft"
+        ;;
+      '.assets[].name')
+        if [ -f "$state/assets.fail" ]; then
+          echo "gh: Server Error (HTTP 500)" >&2
+          exit 1
+        fi
+        if [ -f "$state/assets.list" ]; then
+          cat "$state/assets.list"
+        fi
+        ;;
+      *)
+        echo "fake-gh: unsupported jq filter $filter" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  release)
+    sub=$1
+    shift
+    tag=$1
+    shift
+    case "$sub" in
+      view)
+        [ -f "$state/release" ] || exit 1
+        if [ "${1:-}" = "--json" ]; then
+          field=$2
+          case "$field" in
+            isDraft) cat "$state/draft" ;;
+            assets)
+              if [ -f "$state/assets.list" ]; then
+                cat "$state/assets.list"
+              fi
+              ;;
+          esac
+        fi
+        ;;
+      download)
+        pattern=
+        dir=
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --pattern) pattern=$2; shift 2 ;;
+            --dir) dir=$2; shift 2 ;;
+            --clobber) shift ;;
+            *) shift ;;
+          esac
+        done
+        mkdir -p "$dir"
+        cp "$state/assets/$pattern" "$dir/$pattern"
+        ;;
+      upload)
+        if [ -f "$state/upload.fail" ]; then
+          echo "fake-gh: upload failed" >&2
+          exit 1
+        fi
+        for arg in "$@"; do
+          case "$arg" in
+            --clobber) ;;
+            *)
+              cp "$arg" "$state/assets/$(basename "$arg")"
+              replace_asset "$(basename "$arg")"
+              printf 'upload %s\n' "$(basename "$arg")" >> "$log"
+              ;;
+          esac
+        done
+        ;;
+      create)
+        printf 'create %s\n' "$tag" >> "$log"
+        : > "$state/release"
+        printf 'false\n' > "$state/draft"
+        : > "$state/assets.list"
+        for arg in "$@"; do
+          case "$arg" in
+            --*) ;;
+            *)
+              if [ -f "$arg" ]; then
+                mkdir -p "$state/assets"
+                cp "$arg" "$state/assets/$(basename "$arg")"
+                printf '%s\n' "$(basename "$arg")" >> "$state/assets.list"
+              fi
+              ;;
+          esac
+        done
+        ;;
+      edit)
+        if [ "${1:-}" = "--draft=false" ]; then
+          printf 'false\n' > "$state/draft"
+        fi
+        ;;
+    esac
+    ;;
+  *)
+    echo "fake-gh: unsupported command $command" >&2
+    exit 1
     ;;
 esac

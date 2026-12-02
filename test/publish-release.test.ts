@@ -12,10 +12,19 @@ interface Scenario {
 	draft: boolean;
 	remote: Record<string, string>;
 	local: Record<string, string>;
+	lookupFails?: boolean;
+	draftQueryFails?: boolean;
+	draftValue?: string;
 }
 
 function uploads(log: string) {
 	return log.split("\n").filter((line) => line.startsWith("upload "));
+}
+
+function mutations(log: string) {
+	return log
+		.split("\n")
+		.filter((line) => /^release (create|upload|edit)\b/.test(line));
 }
 
 async function run(scenario: Scenario) {
@@ -35,8 +44,11 @@ async function run(scenario: Scenario) {
 		if (scenario.releaseExists) await writeFile(join(state, "release"), "");
 		await writeFile(
 			join(state, "draft"),
-			scenario.draft ? "true\n" : "false\n",
+			`${scenario.draftValue ?? (scenario.draft ? "true" : "false")}\n`,
 		);
+		if (scenario.lookupFails) await writeFile(join(state, "lookup.fail"), "");
+		if (scenario.draftQueryFails)
+			await writeFile(join(state, "draft.fail"), "");
 		const names = Object.keys(scenario.remote);
 		await writeFile(
 			join(state, "assets.list"),
@@ -72,7 +84,12 @@ async function run(scenario: Scenario) {
 		const assets = await Bun.file(join(state, "assets.list"))
 			.text()
 			.catch(() => "");
-		return { stdout, stderr, exitCode, log, assets };
+		const draft = (
+			await Bun.file(join(state, "draft"))
+				.text()
+				.catch(() => "")
+		).trim();
+		return { stdout, stderr, exitCode, log, assets, draft };
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -156,4 +173,46 @@ test("refuses to replace a differing published binary", async () => {
 	expect(result.exitCode).toBe(1);
 	expect(result.stderr).toContain("refusing to publish partial changes");
 	expect(uploads(result.log)).toEqual([]);
+});
+
+test("fails instead of creating when the release lookup fails", async () => {
+	const result = await run({
+		releaseExists: false,
+		draft: false,
+		remote: {},
+		local: { binary: "linux" },
+		lookupFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot determine release state");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.log).not.toContain("create v1.0.0");
+});
+
+test("fails instead of publishing when the draft state cannot be read", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: { binary: "linux" },
+		local: { binary: "linux" },
+		draftQueryFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot determine whether v1.0.0 is a draft");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("true");
+});
+
+test("fails on a malformed draft state", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		draftValue: "maybe",
+		remote: {},
+		local: { binary: "linux" },
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("malformed draft state");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("maybe");
 });
