@@ -67,6 +67,18 @@ case "$command" in
           echo "gh: Server Error (HTTP 500)" >&2
           exit 1
         fi
+        if [ -f "$state/assets.fail-at" ]; then
+          calls=0
+          if [ -f "$state/assets.calls" ]; then
+            calls=$(cat "$state/assets.calls")
+          fi
+          calls=$((calls + 1))
+          printf '%s\n' "$calls" > "$state/assets.calls"
+          if [ "$calls" -ge "$(cat "$state/assets.fail-at")" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+          fi
+        fi
         if [ -f "$state/assets.list" ]; then
           cat "$state/assets.list"
         fi

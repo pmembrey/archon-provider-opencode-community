@@ -15,6 +15,9 @@ interface Scenario {
 	lookupFails?: boolean;
 	draftQueryFails?: boolean;
 	draftValue?: string;
+	localDirs?: string[];
+	uploadFails?: boolean;
+	assetsFailAt?: number;
 }
 
 function uploads(log: string) {
@@ -49,6 +52,12 @@ async function run(scenario: Scenario) {
 		if (scenario.lookupFails) await writeFile(join(state, "lookup.fail"), "");
 		if (scenario.draftQueryFails)
 			await writeFile(join(state, "draft.fail"), "");
+		if (scenario.uploadFails) await writeFile(join(state, "upload.fail"), "");
+		if (scenario.assetsFailAt !== undefined)
+			await writeFile(
+				join(state, "assets.fail-at"),
+				`${scenario.assetsFailAt}\n`,
+			);
 		const names = Object.keys(scenario.remote);
 		await writeFile(
 			join(state, "assets.list"),
@@ -58,6 +67,8 @@ async function run(scenario: Scenario) {
 			await writeFile(join(state, "assets", name), content);
 		for (const [name, content] of Object.entries(scenario.local))
 			await writeFile(join(release, name), content);
+		for (const name of scenario.localDirs ?? [])
+			await mkdir(join(release, name), { recursive: true });
 
 		const proc = Bun.spawn(
 			["sh", "scripts/publish-release.sh", "v1.0.0", release],
@@ -215,4 +226,83 @@ test("fails on a malformed draft state", async () => {
 	expect(result.stderr).toContain("malformed draft state");
 	expect(mutations(result.log)).toEqual([]);
 	expect(result.draft).toBe("maybe");
+});
+
+test("refuses to publish a draft with an asset this build does not produce", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {
+			binary: "linux",
+			"checksums.txt": "stale",
+			"obsolete-platform": "old",
+		},
+		local: { binary: "linux", "checksums.txt": "hash linux" },
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("obsolete-platform");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("true");
+});
+
+test("completes a partial draft and verifies the inventory", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: { "checksums.txt": "stale" },
+		local: { binary: "linux", "checksums.txt": "hash linux" },
+	});
+	expect(result.exitCode).toBe(0);
+	expect(uploads(result.log)).toEqual([
+		"upload binary",
+		"upload checksums.txt",
+	]);
+	expect(result.assets.trim().split("\n").sort()).toEqual([
+		"binary",
+		"checksums.txt",
+	]);
+	expect(result.log).toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("false");
+});
+
+test("leaves the draft private when an upload fails", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		uploadFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("failed to upload binary");
+	expect(result.log).not.toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("true");
+});
+
+test("leaves the draft private when the final inventory cannot be read", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		assetsFailAt: 2,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot verify the assets on draft v1.0.0");
+	expect(result.log).not.toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("true");
+});
+
+test("rejects a release directory that contains a non-file entry", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		localDirs: ["nested"],
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("unexpected entry");
+	expect(result.stderr).toContain("nested");
+	expect(mutations(result.log)).toEqual([]);
 });
