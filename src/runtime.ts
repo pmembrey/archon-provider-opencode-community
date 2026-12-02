@@ -141,6 +141,8 @@ export async function* streamSession(
 	releaseOnAbort?: () => Promise<void>,
 ): AsyncGenerator<MessageChunk> {
 	const { cwd, options, model, resumeSessionId } = args;
+	const ownTurnToken =
+		typeof metadata?.archonTurn === "string" ? metadata.archonTurn : undefined;
 	const stream = new AbortController();
 	const signal = AbortSignal.any([
 		stream.signal,
@@ -275,7 +277,7 @@ export async function* streamSession(
 			{ sessionID, text: args.prompt, delivery: "queue", metadata },
 			{ signal },
 		);
-		observed = new ObservedTurn(sessionID, inbox.id, validate);
+		observed = new ObservedTurn(sessionID, inbox.id, validate, ownTurnToken);
 		while (!observed.done) {
 			const event = await events.next();
 			signal.throwIfAborted();

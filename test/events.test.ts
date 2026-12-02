@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import type { SessionEventDurable, V2Event } from "@opencode/client";
+import type {
+	SessionEventDurable,
+	SessionInboxItem,
+	V2Event,
+} from "@opencode/client";
 import {
 	aggregateUsage,
 	compileOutputSchema,
@@ -35,6 +39,8 @@ const usage = {
 };
 const deliver = (id = "submitted") =>
 	event("session.inbox.delivered", { sessionID, inboxID: id });
+const enqueue = (id: string, item: SessionInboxItem) =>
+	event("session.inbox.enqueued", { sessionID, inboxID: id, item });
 const start = (id = assistantMessageID) =>
 	event("session.step.started", {
 		sessionID,
@@ -381,14 +387,115 @@ test("a setup failure before inbox delivery is attributed only after enqueue and
 	});
 });
 
-test("a second inbox delivery ends attribution without accepting its future assistant steps", () => {
+test("another client's inbox item ends attribution and is named in the evidence", () => {
 	const turn = begin();
+	turn.accept(
+		enqueue("unrelated", {
+			type: "user",
+			payload: { text: "typed into a terminal" },
+			delivery: "queue",
+		}),
+	);
 	expect(turn.accept(deliver("unrelated"))[0]).toMatchObject({
 		type: "result",
 		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox unrelated, type: user, origin: another client)",
+		],
 	});
 	expect(turn.accept(start("someone-else"))).toEqual([]);
 	expect(turn.accept(text("unrelated answer", "someone-else"))).toEqual([]);
+});
+
+test("an unrecorded second delivery fails closed and says its origin is unknown", () => {
+	const turn = begin();
+	expect(turn.accept(deliver("mystery"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox mystery, origin: unrecorded)",
+		],
+	});
+});
+
+test("OpenCode's own synthetic, compaction and move deliveries keep the turn open", () => {
+	const turn = begin();
+	for (const [id, item] of [
+		[
+			"continuation",
+			{ type: "synthetic", payload: { text: "continue" }, delivery: "steer" },
+		],
+		["compact", { type: "compaction", payload: {}, delivery: "queue" }],
+		[
+			"move",
+			{
+				type: "move",
+				payload: { location: {}, projectID: "p" },
+				delivery: "queue",
+			},
+		],
+	] as const) {
+		turn.accept(enqueue(id, item as SessionInboxItem));
+		expect(turn.accept(deliver(id))).toEqual([]);
+		expect(turn.done).toBe(false);
+	}
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after continuation", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after continuation" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		sessionId: sessionID,
+		text: "after continuation",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a prompt tagged with this turn's token is the plugin's own retry and is accepted", () => {
+	const turn = new ObservedTurn(
+		sessionID,
+		"submitted",
+		undefined,
+		"turn-token",
+	);
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(
+		enqueue("retry", {
+			type: "user",
+			payload: { text: "same prompt", metadata: { archonTurn: "turn-token" } },
+			delivery: "queue",
+		}),
+	);
+	expect(turn.accept(deliver("retry"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("an untagged user item still fails after an accepted continuation", () => {
+	const turn = begin();
+	turn.accept(
+		enqueue("continuation", {
+			type: "synthetic",
+			payload: { text: "continue" },
+			delivery: "steer",
+		}),
+	);
+	expect(turn.accept(deliver("continuation"))).toEqual([]);
+	turn.accept(
+		enqueue("foreign", {
+			type: "user",
+			payload: { text: "another client" },
+			delivery: "queue",
+		}),
+	);
+	expect(turn.accept(deliver("foreign"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox foreign, type: user, origin: another client)",
+		],
+	});
 });
 
 test("native RPC error tags distinguish missing models, rejected credentials and vendor throttling without HTTP status", () => {

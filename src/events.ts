@@ -7,6 +7,7 @@ import {
 	truncateToolOutput,
 } from "@archon/provider-contract";
 import type {
+	SessionInboxItem,
 	SessionLogItem,
 	SessionStepEnded,
 	SessionStepFailed,
@@ -423,10 +424,30 @@ type Step = {
 	pending: Map<string, Block>;
 };
 
+// Only user prompts can arrive from another client. Synthetic, compaction and
+// move items are enqueued by OpenCode itself while a turn is running.
+function inboxItemOrigin(
+	item: SessionInboxItem,
+	ownTurnToken: string | undefined,
+): "internal" | "own" | "another client" {
+	if (item.type !== "user") return "internal";
+	const metadata = item.payload.metadata;
+	const tagged =
+		ownTurnToken !== undefined &&
+		metadata !== null &&
+		typeof metadata === "object" &&
+		metadata.archonTurn === ownTurnToken;
+	return tagged ? "own" : "another client";
+}
+
 export class ObservedTurn {
 	private readonly steps = new Map<string, Step>();
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
+	private readonly inboxItems = new Map<
+		string,
+		{ type: SessionInboxItem["type"]; origin: string }
+	>();
 	private readonly text: string[] = [];
 	private readonly validate?: ValidateFunction;
 	private submitted = false;
@@ -441,6 +462,7 @@ export class ObservedTurn {
 		private readonly sessionId: string,
 		private readonly inboxId: string,
 		schema?: Record<string, unknown> | ValidateFunction,
+		private readonly ownTurnToken?: string,
 	) {
 		if (schema)
 			this.validate =
@@ -463,21 +485,41 @@ export class ObservedTurn {
 			this.seenEvents.add(event.id);
 		}
 		switch (event.type) {
-			case "session.inbox.enqueued":
-				if (event.data.inboxID === this.inboxId) this.submitted = true;
+			case "session.inbox.enqueued": {
+				const { inboxID, item } = event.data;
+				if (inboxID === this.inboxId) this.submitted = true;
+				else
+					this.inboxItems.set(inboxID, {
+						type: item.type,
+						origin: inboxItemOrigin(item, this.ownTurnToken),
+					});
 				return [];
+			}
 			case "session.execution.started":
 				this.startedAfterSubmit = this.submitted;
 				return [];
-			case "session.inbox.delivered":
-				if (event.data.inboxID === this.inboxId) this.delivered = true;
-				else if (this.delivered)
-					return this.close({
-						class: "unknown",
-						evidence: "OpenCode delivered another inbox item during this turn",
-					});
-				else this.startedAfterSubmit = false;
-				return [];
+			case "session.inbox.delivered": {
+				const { inboxID } = event.data;
+				if (inboxID === this.inboxId) {
+					this.delivered = true;
+					return [];
+				}
+				if (!this.delivered) {
+					this.startedAfterSubmit = false;
+					return [];
+				}
+				const item = this.inboxItems.get(inboxID);
+				// OpenCode enqueues its own synthetic continuations and compactions
+				// during a running turn, and the plugin may resubmit its own tagged
+				// prompt. Only an item enqueued by another client invalidates this turn.
+				if (item && item.origin !== "another client") return [];
+				return this.close({
+					class: "unknown",
+					evidence: item
+						? `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, type: ${item.type}, origin: ${item.origin})`
+						: `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, origin: unrecorded)`,
+				});
+			}
 			case "session.inbox.cancelled":
 				return event.data.inboxID === this.inboxId
 					? this.close(
