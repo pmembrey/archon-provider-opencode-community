@@ -66,6 +66,13 @@ const begin = (schema?: Record<string, unknown>) => {
 };
 const inputStart = (id: string, name: string) =>
 	event("session.tool.input.started", { ...owner, id, name });
+const progress = (id: string, metadata: Record<string, unknown>) =>
+	({
+		type: "session.tool.progress",
+		data: { ...owner, id, metadata },
+		id: String(++seq),
+		created: seq,
+	}) as unknown as V2Event;
 const called = (id: string, input: Record<string, unknown>) =>
 	event("session.tool.called", { ...owner, id, input, executed: false });
 const success = (id: string, output: string) =>
@@ -456,6 +463,59 @@ test("a report from a child session this turn started keeps the turn open", () =
 		text: "after the child report",
 	});
 	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a report from a child reused by a subagent call keeps the turn open", () => {
+	const turn = begin();
+	turn.accept(inputStart("reuse", "subagent"));
+	turn.accept(
+		called("reuse", {
+			agent: "explore",
+			description: "ask again",
+			prompt: "second question",
+			sessionID: "child-existing",
+		}),
+	);
+	turn.accept(success("reuse", "working in the background"));
+	turn.accept(childReport("report", "child-existing"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after reused child", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after reused child" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		text: "after reused child",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("subagent progress metadata also attributes a reused child", () => {
+	const turn = begin();
+	turn.accept(inputStart("reuse", "subagent"));
+	turn.accept(
+		progress("reuse", { sessionID: "child-progress", status: "running" }),
+	);
+	turn.accept(childReport("report", "child-progress"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("only a subagent tool attributes a reused child session", () => {
+	const turn = begin();
+	turn.accept(inputStart("read", "read"));
+	turn.accept(called("read", { sessionID: "not-a-child" }));
+	turn.accept(success("read", "content"));
+	turn.accept(childReport("report", "not-a-child"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
+		],
+	});
 });
 
 test("a synthetic naming a child this turn did not start fails as unverified", () => {

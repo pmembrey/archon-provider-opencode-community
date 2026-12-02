@@ -424,6 +424,14 @@ type Step = {
 	pending: Map<string, Block>;
 };
 
+const SUBAGENT_TOOL_NAMES = new Set(["subagent", "task"]);
+
+function childSessionID(input: unknown): string | undefined {
+	if (input === null || typeof input !== "object") return undefined;
+	const sessionID = (input as Record<string, unknown>).sessionID;
+	return typeof sessionID === "string" && sessionID ? sessionID : undefined;
+}
+
 // Another client can only send a user prompt. OpenCode-authored synthetics are
 // accepted only when they report a child session this turn actually started.
 function inboxItemInfo(
@@ -662,7 +670,25 @@ export class ObservedTurn {
 				const tool = step.tools.get(event.data.id);
 				if (!tool) return this.missingTool();
 				tool.input = event.data.input;
+				// A resumed parent reuses an existing child by session ID instead of
+				// creating or forking one, so the tool call is the only child evidence.
+				if (SUBAGENT_TOOL_NAMES.has(tool.name)) {
+					const childID = childSessionID(event.data.input);
+					if (childID) this.childSessions.add(childID);
+				}
 				return announce(tool);
+			}
+			case "session.tool.progress": {
+				const tool = step.tools.get(event.data.id);
+				const childID = event.data.metadata.sessionID;
+				if (
+					tool &&
+					SUBAGENT_TOOL_NAMES.has(tool.name) &&
+					typeof childID === "string" &&
+					childID
+				)
+					this.childSessions.add(childID);
+				return [];
 			}
 			case "session.tool.success":
 			case "session.tool.failed":

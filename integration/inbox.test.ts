@@ -196,3 +196,189 @@ test("a native child report delivered mid-turn does not end the turn", async () 
 		},
 	);
 }, 60_000);
+
+// A resumed parent does not create or fork its existing child again: it calls
+// subagent with the child's session ID. No creation event names that child, so
+// the report is attributable only through the parent's own tool call.
+test("a resumed parent accepts a report from the child it reuses", async () => {
+	let childID: string | undefined;
+	let parentSteps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (isChildRequest(req)) return answer(req, "child answer");
+			// After a submission the plugin removes every tool and starts a final
+			// text step; that request must not advance the script.
+			if (!req.tools?.length) return answer(req, "done");
+			parentSteps++;
+			if (parentSteps === 1)
+				return callTool(
+					req,
+					"subagent",
+					{
+						agent: "explore",
+						description: "start child",
+						prompt: "first question",
+					},
+					"spawn",
+				);
+			if (parentSteps === 2)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 2", description: "hold the turn" },
+					"hold-first",
+				);
+			if (parentSteps === 3)
+				return callTool(
+					req,
+					STRUCTURED_TOOL,
+					{ value: "first" },
+					"submit-first",
+				);
+			if (parentSteps === 4) {
+				if (!childID) throw new Error("the first turn did not report a child");
+				return callTool(
+					req,
+					"subagent",
+					{
+						agent: "explore",
+						description: "ask again",
+						prompt: "second question",
+						sessionID: childID,
+					},
+					"reuse",
+				);
+			}
+			if (parentSteps === 5)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 2", description: "hold the turn" },
+					"hold-second",
+				);
+			if (parentSteps === 6)
+				return callTool(
+					req,
+					STRUCTURED_TOOL,
+					{ value: "second" },
+					"submit-second",
+				);
+			return answer(req, "done");
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Resumed parent",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const runTurn = async (text: string) => {
+							const events = client.event
+								.subscribe({ signal: abort.signal })
+								[Symbol.asyncIterator]();
+							const connected = await events.next();
+							if (connected.done || connected.value.type !== "server.connected")
+								throw new Error("OpenCode event stream failed to connect");
+							const inbox = await client.session.prompt({
+								sessionID: session.id,
+								text,
+								delivery: "queue",
+								metadata: scope.metadata,
+							});
+							const turn = new ObservedTurn(
+								session.id,
+								inbox.id,
+								schema,
+								token,
+							);
+							const chunks: MessageChunk[] = [];
+							const reports: {
+								id: string;
+								metadata?: Record<string, unknown>;
+							}[] = [];
+							let deliveredMidTurn = false;
+							let childCreated = false;
+							while (!turn.done) {
+								const event = await withTimeout(
+									events.next(),
+									30_000,
+									"the turn did not finish",
+								);
+								if (event.done) break;
+								const value = event.value;
+								if (
+									value.type === "session.created" &&
+									value.data.parentID === session.id
+								)
+									childCreated = true;
+								if (
+									value.type === "session.inbox.enqueued" &&
+									value.data.sessionID === session.id &&
+									value.data.item.type === "synthetic"
+								) {
+									const metadata = value.data.item.payload.metadata;
+									if (metadata?.source === "subagent")
+										reports.push({ id: value.data.inboxID, metadata });
+								}
+								const wasDone = turn.done;
+								if (
+									value.type === "session.inbox.delivered" &&
+									reports.some((report) => report.id === value.data.inboxID)
+								)
+									deliveredMidTurn = !wasDone;
+								chunks.push(...turn.accept(value));
+							}
+							await events.return?.();
+							return {
+								result: chunks.at(-1),
+								reports,
+								deliveredMidTurn,
+								childCreated,
+							};
+						};
+
+						const first = await runTurn("start a child for the review");
+						expect(first.result).toMatchObject({
+							type: "result",
+							structuredOutput: { value: "first" },
+						});
+						expect(first.reports).toHaveLength(1);
+						childID = first.reports[0]?.metadata?.childID as string;
+						expect(childID).toBeDefined();
+						expect(first.childCreated).toBe(true);
+
+						const second = await runTurn("ask the child a second question");
+						expect(second.result).toMatchObject({
+							type: "result",
+							structuredOutput: { value: "second" },
+						});
+						expect(second.reports).toHaveLength(1);
+						expect(second.reports[0]?.metadata?.childID).toBe(childID);
+						expect(second.deliveredMidTurn).toBe(true);
+						// Reusing a child emits no creation or fork event.
+						expect(second.childCreated).toBe(false);
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 90_000);
