@@ -509,6 +509,7 @@ export class ObservedTurn {
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
 	private readonly backgroundShells = new Set<string>();
+	private readonly operatorShells = new Set<string>();
 	private readonly toolCallIDs = new Set<string>();
 	private readonly inboxItems = new Map<
 		string,
@@ -544,12 +545,27 @@ export class ObservedTurn {
 		)
 			return [];
 		const data = event.data;
+		// The operator's own shell emits session.shell.started with its exact ID.
+		// It never becomes workflow input, even while the turn has execute open.
+		if (event.type === "session.shell.started") {
+			const shellID = event.data.shell?.id;
+			if (typeof shellID === "string" && shellID) {
+				this.operatorShells.add(shellID);
+				this.backgroundShells.delete(shellID);
+			}
+			return [];
+		}
 		// A background shell reports its result through a synthetic item. The shell
 		// itself is announced before it runs, and only a shell announced after this
 		// turn's prompt can contribute to it.
 		if (event.type === "shell.created") {
 			const shell = shellCreated(data);
-			if (shell && shell.sessionID === this.sessionId && this.delivered) {
+			if (
+				shell &&
+				shell.sessionID === this.sessionId &&
+				this.delivered &&
+				!this.operatorShells.has(shell.id)
+			) {
 				if (shell.callID !== undefined) {
 					if (this.toolCallIDs.has(shell.callID))
 						this.backgroundShells.add(shell.id);
@@ -604,16 +620,23 @@ export class ObservedTurn {
 				// prompt from another client invalidates the turn.
 				if (item?.own) return [];
 				if (item?.childID && this.childSessions.has(item.childID)) return [];
-				if (item?.shellID && this.backgroundShells.has(item.shellID)) return [];
+				if (
+					item?.shellID &&
+					this.backgroundShells.has(item.shellID) &&
+					!this.operatorShells.has(item.shellID)
+				)
+					return [];
 				const origin = !item
 					? "unrecorded"
 					: item.childID
 						? "unverified child report"
-						: item.shellID
-							? "unverified background job"
-							: item.type === "user"
-								? "another client"
-								: "unattributed";
+						: item.shellID && this.operatorShells.has(item.shellID)
+							? "operator shell"
+							: item.shellID
+								? "unverified background job"
+								: item.type === "user"
+									? "another client"
+									: "unattributed";
 				return this.close({
 					class: "unknown",
 					evidence: item
@@ -799,7 +822,8 @@ export class ObservedTurn {
 		if (event.type === "session.tool.success" && tool.name === "shell") {
 			const status = event.data.metadata?.status;
 			const shellID = shellJobID(event.data.metadata);
-			if (status === "running" && shellID) this.backgroundShells.add(shellID);
+			if (status === "running" && shellID && !this.operatorShells.has(shellID))
+				this.backgroundShells.add(shellID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (

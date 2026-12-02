@@ -794,3 +794,129 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 		{ experimental: { full_codemode: true } },
 	);
 }, 60_000);
+
+// The operator can run a shell in the same session while the workflow has an
+// execute call open. That shell is announced through session.shell.started and
+// must never be treated as a workflow job, even though its completion is
+// delivered as a synthetic inbox item.
+test("an operator shell during an execute call is not workflow input", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 4000) {} return "held";',
+					},
+					"execute-call",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "should not submit" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Operator shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "keep the turn busy while the operator looks around",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						let operatorShellID: string | undefined;
+						let reportShellID: string | undefined;
+						let reportID: string | undefined;
+						let deliveredMidTurn = false;
+						setTimeout(() => {
+							void client.session.shell({
+								sessionID: session.id,
+								command: "sleep 1; echo operator-done",
+							});
+						}, 800);
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.shell.started" &&
+								value.data.sessionID === session.id
+							)
+								operatorShellID = value.data.shell.id;
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "shell"
+							) {
+								reportID = value.data.inboxID;
+								reportShellID = value.data.item.payload.metadata
+									.shellID as string;
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === reportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(operatorShellID).toBeDefined();
+						expect(reportShellID).toBe(operatorShellID);
+						expect(deliveredMidTurn).toBe(true);
+						expect(result.isError).toBe(true);
+						expect(result.failure?.evidence).toContain(
+							"origin: operator shell",
+						);
+						expect(result.structuredOutput).toBeUndefined();
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 90_000);

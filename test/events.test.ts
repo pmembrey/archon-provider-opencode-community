@@ -466,6 +466,20 @@ const shellStarted = (
 		id: String(++seq),
 		created: seq,
 	}) as unknown as V2Event;
+const operatorShellStarted = (id: string) =>
+	event("session.shell.started", {
+		sessionID,
+		shell: {
+			id,
+			status: "running",
+			command: "echo operator",
+			cwd: "/work",
+			shell: "/bin/zsh",
+			file: "/work/operator.out",
+			metadata: { sessionID, background: true },
+			time: { started: 1 },
+		},
+	});
 const shellReport = (id: string, shellID: string) =>
 	enqueue(id, {
 		type: "synthetic",
@@ -678,6 +692,36 @@ test("a shell.created without a call ID needs an open execute call", () => {
 		isError: true,
 		errors: [
 			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("an operator shell is excluded while execute is open", () => {
+	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
+	turn.accept(operatorShellStarted("sh-operator"));
+	turn.accept(shellStarted("sh-operator"));
+	turn.accept(shellReport("report", "sh-operator"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: operator shell)",
+		],
+	});
+});
+
+test("an operator shell removes a shell that was already recorded", () => {
+	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
+	turn.accept(shellStarted("sh-operator"));
+	turn.accept(operatorShellStarted("sh-operator"));
+	turn.accept(shellReport("report", "sh-operator"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: operator shell)",
 		],
 	});
 });
