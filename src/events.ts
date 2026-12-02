@@ -432,12 +432,51 @@ function childSessionID(input: unknown): string | undefined {
 	return typeof sessionID === "string" && sessionID ? sessionID : undefined;
 }
 
+function shellJobID(metadata: unknown): string | undefined {
+	if (metadata === null || typeof metadata !== "object") return undefined;
+	const record = metadata as Record<string, unknown>;
+	for (const key of ["shellID", "jobID"]) {
+		const value = record[key];
+		if (typeof value === "string" && value) return value;
+	}
+	return undefined;
+}
+
+function shellCreated(data: unknown):
+	| {
+			id: string;
+			sessionID: string;
+			callID?: string;
+	  }
+	| undefined {
+	if (data === null || typeof data !== "object") return undefined;
+	const info = (data as Record<string, unknown>).info;
+	if (info === null || typeof info !== "object") return undefined;
+	const record = info as Record<string, unknown>;
+	const metadata = record.metadata;
+	if (metadata === null || typeof metadata !== "object") return undefined;
+	const meta = metadata as Record<string, unknown>;
+	if (typeof record.id !== "string" || typeof meta.sessionID !== "string")
+		return undefined;
+	return {
+		id: record.id,
+		sessionID: meta.sessionID,
+		callID: typeof meta.callID === "string" ? meta.callID : undefined,
+	};
+}
+
 // Another client can only send a user prompt. OpenCode-authored synthetics are
-// accepted only when they report a child session this turn actually started.
+// accepted only when they report a child session or a background job this turn
+// actually started.
 function inboxItemInfo(
 	item: SessionInboxItem,
 	ownTurnToken: string | undefined,
-): { type: SessionInboxItem["type"]; own: boolean; childID?: string } {
+): {
+	type: SessionInboxItem["type"];
+	own: boolean;
+	childID?: string;
+	shellID?: string;
+} {
 	if (item.type === "user") {
 		const metadata = item.payload.metadata;
 		const own =
@@ -448,15 +487,18 @@ function inboxItemInfo(
 		return { type: item.type, own };
 	}
 	if (item.type === "synthetic") {
-		const metadata = item.payload.metadata;
+		const metadata =
+			item.payload.metadata !== null &&
+			typeof item.payload.metadata === "object"
+				? (item.payload.metadata as Record<string, unknown>)
+				: undefined;
 		const childID =
-			metadata !== null &&
-			typeof metadata === "object" &&
-			metadata.source === "subagent" &&
-			typeof metadata.childID === "string"
+			metadata?.source === "subagent" && typeof metadata.childID === "string"
 				? metadata.childID
 				: undefined;
-		return { type: item.type, own: false, childID };
+		const shellID =
+			metadata?.source === "shell" ? shellJobID(metadata) : undefined;
+		return { type: item.type, own: false, childID, shellID };
 	}
 	return { type: item.type, own: false };
 }
@@ -466,6 +508,9 @@ export class ObservedTurn {
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
+	private readonly backgroundShells = new Set<string>();
+	private readonly operatorShells = new Set<string>();
+	private readonly toolCallIDs = new Set<string>();
 	private readonly inboxItems = new Map<
 		string,
 		ReturnType<typeof inboxItemInfo>
@@ -500,6 +545,38 @@ export class ObservedTurn {
 		)
 			return [];
 		const data = event.data;
+		// The operator's own shell emits session.shell.started with its exact ID.
+		// It never becomes workflow input, even while the turn has execute open.
+		if (event.type === "session.shell.started") {
+			const shellID = event.data.shell?.id;
+			if (typeof shellID === "string" && shellID) {
+				this.operatorShells.add(shellID);
+				this.backgroundShells.delete(shellID);
+			}
+			return [];
+		}
+		// A background shell reports its result through a synthetic item. The shell
+		// itself is announced before it runs, and only a shell announced after this
+		// turn's prompt can contribute to it.
+		if (event.type === "shell.created") {
+			const shell = shellCreated(data);
+			if (
+				shell &&
+				shell.sessionID === this.sessionId &&
+				this.delivered &&
+				!this.operatorShells.has(shell.id)
+			) {
+				if (shell.callID !== undefined) {
+					if (this.toolCallIDs.has(shell.callID))
+						this.backgroundShells.add(shell.id);
+				} else if (this.hasOpenTool("execute")) {
+					// 2.3 names only the session. A Code Mode shell is announced while
+					// its execute call is still open; nothing else can be attributed.
+					this.backgroundShells.add(shell.id);
+				}
+			}
+			return [];
+		}
 		// A subagent reports back through a synthetic item that names its child
 		// session. Remember children this turn started so the report is attributable.
 		if (event.type === "session.created" || event.type === "session.forked") {
@@ -543,13 +620,23 @@ export class ObservedTurn {
 				// prompt from another client invalidates the turn.
 				if (item?.own) return [];
 				if (item?.childID && this.childSessions.has(item.childID)) return [];
+				if (
+					item?.shellID &&
+					this.backgroundShells.has(item.shellID) &&
+					!this.operatorShells.has(item.shellID)
+				)
+					return [];
 				const origin = !item
 					? "unrecorded"
 					: item.childID
 						? "unverified child report"
-						: item.type === "user"
-							? "another client"
-							: "unattributed";
+						: item.shellID && this.operatorShells.has(item.shellID)
+							? "operator shell"
+							: item.shellID
+								? "unverified background job"
+								: item.type === "user"
+									? "another client"
+									: "unattributed";
 				return this.close({
 					class: "unknown",
 					evidence: item
@@ -651,6 +738,7 @@ export class ObservedTurn {
 			}
 			case "session.tool.input.started": {
 				const { id, name } = event.data;
+				this.toolCallIDs.add(id);
 				if (!step.tools.has(id)) {
 					// Model providers may restart their tool-call numbering at each step.
 					let unique = id;
@@ -678,6 +766,13 @@ export class ObservedTurn {
 			default:
 				return [];
 		}
+	}
+
+	private hasOpenTool(name: string): boolean {
+		for (const step of this.steps.values())
+			for (const tool of step.tools.values())
+				if (!tool.closed && tool.name === name) return true;
+		return false;
 	}
 
 	private missingTool(): MessageChunk[] {
@@ -720,6 +815,15 @@ export class ObservedTurn {
 		) {
 			const childID = childSessionID(event.data.metadata);
 			if (childID) this.childSessions.add(childID);
+		}
+		// A background shell job reports its result into the same session. A shell
+		// that timed out in the foreground moves to the background too, so the
+		// running status (not the requested input) marks a job that will report.
+		if (event.type === "session.tool.success" && tool.name === "shell") {
+			const status = event.data.metadata?.status;
+			const shellID = shellJobID(event.data.metadata);
+			if (status === "running" && shellID && !this.operatorShells.has(shellID))
+				this.backgroundShells.add(shellID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (

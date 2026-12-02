@@ -85,7 +85,7 @@ const success = (id: string, output: string) =>
 const successWith = (
 	id: string,
 	output: string,
-	metadata: { sessionID: string },
+	metadata: Record<string, string>,
 ) =>
 	event("session.tool.success", {
 		...owner,
@@ -447,6 +447,54 @@ const childCreated = (id: string, parent = sessionID) =>
 		slug: "child",
 		version: "2.4.3",
 	});
+const shellStarted = (
+	id: string,
+	shell: { sessionID?: string; callID?: string } = {},
+) =>
+	({
+		type: "shell.created",
+		data: {
+			info: {
+				id,
+				status: "running",
+				metadata: {
+					sessionID: shell.sessionID ?? sessionID,
+					...(shell.callID === undefined ? {} : { callID: shell.callID }),
+				},
+			},
+		},
+		id: String(++seq),
+		created: seq,
+	}) as unknown as V2Event;
+const operatorShellStarted = (id: string) =>
+	event("session.shell.started", {
+		sessionID,
+		shell: {
+			id,
+			status: "running",
+			command: "echo operator",
+			cwd: "/work",
+			shell: "/bin/zsh",
+			file: "/work/operator.out",
+			metadata: { sessionID, background: true },
+			time: { started: 1 },
+		},
+	});
+const shellReport = (id: string, shellID: string) =>
+	enqueue(id, {
+		type: "synthetic",
+		payload: {
+			text: `<background-result kind="shell" id="${shellID}" state="completed">done</background-result>`,
+			description: "sleep 5",
+			metadata: {
+				source: "shell",
+				shellID,
+				jobID: shellID,
+				state: "completed",
+			},
+		},
+		delivery: "steer",
+	});
 const childReport = (id: string, childID: string, source = "subagent") =>
 	enqueue(id, {
 		type: "synthetic",
@@ -543,6 +591,209 @@ test("only a subagent tool attributes a reused child session", () => {
 		errors: [
 			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
 		],
+	});
+});
+
+test("a background shell job's report keeps the turn open", () => {
+	const turn = begin();
+	turn.accept(inputStart("bg", "shell"));
+	turn.accept(
+		called("bg", { command: "sleep 5; echo done", background: true }),
+	);
+	turn.accept(
+		successWith("bg", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-1",
+		}),
+	);
+	turn.accept(shellReport("report", "sh-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after the job", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after the job" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		text: "after the job",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a foreground shell that times out is attributed like a background job", () => {
+	const turn = begin();
+	turn.accept(inputStart("timeout", "shell"));
+	turn.accept(called("timeout", { command: "sleep 2", timeout: 100 }));
+	turn.accept(
+		successWith("timeout", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-timeout",
+		}),
+	);
+	turn.accept(shellReport("report", "sh-timeout"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a Code Mode shell is attributed through its shell.created event", () => {
+	const turn = begin();
+	turn.accept(inputStart("code-mode-shell", "execute"));
+	turn.accept(shellStarted("sh-code", { callID: "code-mode-shell" }));
+	turn.accept(shellReport("report", "sh-code"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a shell.created from another call is not attributed", () => {
+	const turn = begin();
+	turn.accept(inputStart("our-call", "execute"));
+	turn.accept(shellStarted("sh-foreign", { callID: "another-call" }));
+	turn.accept(shellReport("report", "sh-foreign"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a shell.created without a call ID is attributed while execute is open", () => {
+	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
+	turn.accept(shellStarted("sh-legacy"));
+	turn.accept(shellReport("report", "sh-legacy"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a shell.created without a call ID before prompt delivery is not attributed", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	turn.accept(shellStarted("sh-early"));
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(shellReport("report", "sh-early"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a shell.created without a call ID needs an open execute call", () => {
+	const turn = begin();
+	turn.accept(shellStarted("sh-idle"));
+	turn.accept(shellReport("report", "sh-idle"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("an operator shell is excluded while execute is open", () => {
+	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
+	turn.accept(operatorShellStarted("sh-operator"));
+	turn.accept(shellStarted("sh-operator"));
+	turn.accept(shellReport("report", "sh-operator"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: operator shell)",
+		],
+	});
+});
+
+test("an operator shell removes a shell that was already recorded", () => {
+	const turn = begin();
+	turn.accept(inputStart("exec", "execute"));
+	turn.accept(shellStarted("sh-operator"));
+	turn.accept(operatorShellStarted("sh-operator"));
+	turn.accept(shellReport("report", "sh-operator"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: operator shell)",
+		],
+	});
+});
+
+test("a shell.created for a different session is not attributed", () => {
+	const turn = begin();
+	turn.accept(shellStarted("sh-other-session", { sessionID: "other" }));
+	turn.accept(shellReport("report", "sh-other-session"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+	});
+});
+
+test("a foreground shell call does not attribute a background job report", () => {
+	const turn = begin();
+	turn.accept(inputStart("fg", "shell"));
+	turn.accept(called("fg", { command: "sleep 5" }));
+	turn.accept(
+		successWith("fg", "Command finished", { shellID: "sh-foreground" }),
+	);
+	turn.accept(shellReport("report", "sh-foreground"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a failed background shell call does not attribute its job", () => {
+	const turn = begin();
+	turn.accept(inputStart("bg", "shell"));
+	turn.accept(called("bg", { command: "sleep 5", background: true }));
+	turn.accept(failure("bg", "shell.execution"));
+	turn.accept(shellReport("report", "sh-failed"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a background job report after the first result keeps that result final", () => {
+	const schema = {
+		type: "object",
+		properties: { answer: { type: "integer" } },
+		required: ["answer"],
+		additionalProperties: false,
+	};
+	const turn = begin(schema);
+	for (const e of [
+		inputStart("bg", "shell"),
+		called("bg", { command: "sleep 5", background: true }),
+		successWith("bg", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-1",
+		}),
+		inputStart("out", STRUCTURED_TOOL),
+		called("out", { answer: 1 }),
+		success("out", "recorded"),
+	])
+		turn.accept(e);
+	turn.accept(shellReport("report", "sh-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	expect(turn.accept(end())[0]).toMatchObject({
+		type: "result",
+		structuredOutput: { answer: 1 },
 	});
 });
 

@@ -382,3 +382,541 @@ test("a resumed parent accepts a report from the child it reuses", async () => {
 		},
 	);
 }, 90_000);
+
+// A background shell job reports its result into the same session. The report
+// must be attributed to the turn that started the job, not treated as a foreign
+// inbox item.
+test("a background shell job's report does not end the turn", async () => {
+	let submitReady = false;
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			// After a submission the plugin removes every tool and starts a final
+			// text step; that request must not advance the script.
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"shell",
+					{
+						command: "sleep 2; echo done",
+						background: true,
+						description: "run the tests",
+					},
+					"bg",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 5", description: "keep working" },
+					"hold",
+				);
+			if (!submitReady) {
+				submitReady = true;
+				return callTool(
+					req,
+					STRUCTURED_TOOL,
+					{ value: "tests passed" },
+					"submit-result",
+				);
+			}
+			return answer(req, "done");
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Background job",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the tests in the background and keep working",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const shellSuccessIDs: string[] = [];
+						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id
+							) {
+								const shellID = value.data.metadata?.shellID;
+								if (typeof shellID === "string") shellSuccessIDs.push(shellID);
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic"
+							) {
+								const metadata = value.data.item.payload.metadata;
+								if (metadata?.source === "shell") {
+									shellReportID = value.data.inboxID;
+									shellReportMetadata = metadata;
+								}
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(deliveredMidTurn).toBe(true);
+						expect(shellReportMetadata).toMatchObject({
+							source: "shell",
+							state: "completed",
+						});
+						expect(shellSuccessIDs).toContain(
+							shellReportMetadata?.shellID as string,
+						);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "tests passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
+
+// A foreground command that exceeds its timeout is moved to the background and
+// reports its result later. The requested input did not ask for the background,
+// so the running status from the successful call has to attribute it.
+test("a foreground shell that times out is attributed to the turn", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 2; echo done", timeout: 100 },
+					"timeout",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 5", description: "keep working" },
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "timeout passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Timed-out shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run sleep with a short timeout and keep working",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const runningShellIDs: string[] = [];
+						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id &&
+								value.data.metadata?.status === "running"
+							) {
+								const shellID = value.data.metadata.shellID;
+								if (typeof shellID === "string") runningShellIDs.push(shellID);
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic"
+							) {
+								const metadata = value.data.item.payload.metadata;
+								if (metadata?.source === "shell") {
+									shellReportID = value.data.inboxID;
+									shellReportMetadata = metadata;
+								}
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(deliveredMidTurn).toBe(true);
+						expect(runningShellIDs).toContain(
+							shellReportMetadata?.shellID as string,
+						);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "timeout passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
+
+// A shell run through Code Mode names the execute tool, not shell, in the
+// tool-success event. The native shell.created event names the enclosing call.
+test("a Code Mode shell is attributed through shell.created", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'return await tools.shell({ command: "sleep 2; echo done", timeout: 100 });',
+					},
+					"code-mode-shell",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 3000) {} return "waited";',
+					},
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "code mode passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Code Mode shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the tests through Code Mode with a short timeout",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const createdShells: { id?: string; callID?: string }[] = [];
+						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (value.type === "shell.created") {
+								const info = (
+									value.data as unknown as {
+										info?: {
+											id?: string;
+											metadata?: { sessionID?: string; callID?: string };
+										};
+									}
+								).info;
+								if (info?.metadata?.sessionID === session.id)
+									createdShells.push({
+										id: info.id,
+										callID: info.metadata.callID,
+									});
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "shell"
+							) {
+								shellReportID = value.data.inboxID;
+								shellReportMetadata = value.data.item.payload.metadata;
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						// The created shell must be the one the report names. 2.4.3 also
+						// names the enclosing call; 2.3.2 leaves the call ID undefined.
+						const created = createdShells.find(
+							(shell) => shell.id === shellReportMetadata?.shellID,
+						);
+						expect(created).toBeDefined();
+						if (created?.callID !== undefined)
+							expect(created.callID).toBe("code-mode-shell");
+						expect(deliveredMidTurn).toBe(true);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "code mode passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 60_000);
+
+// The operator can run a shell in the same session while the workflow has an
+// execute call open. That shell is announced through session.shell.started and
+// must never be treated as a workflow job, even though its completion is
+// delivered as a synthetic inbox item.
+test("an operator shell during an execute call is not workflow input", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 4000) {} return "held";',
+					},
+					"execute-call",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "should not submit" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Operator shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "keep the turn busy while the operator looks around",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						let operatorShellID: string | undefined;
+						let reportShellID: string | undefined;
+						let reportID: string | undefined;
+						let deliveredMidTurn = false;
+						setTimeout(() => {
+							void client.session.shell({
+								sessionID: session.id,
+								command: "sleep 1; echo operator-done",
+							});
+						}, 800);
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.shell.started" &&
+								value.data.sessionID === session.id
+							)
+								operatorShellID = value.data.shell.id;
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "shell"
+							) {
+								reportID = value.data.inboxID;
+								reportShellID = value.data.item.payload.metadata
+									.shellID as string;
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === reportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(operatorShellID).toBeDefined();
+						expect(reportShellID).toBe(operatorShellID);
+						expect(deliveredMidTurn).toBe(true);
+						expect(result.isError).toBe(true);
+						expect(result.failure?.evidence).toContain(
+							"origin: operator shell",
+						);
+						expect(result.structuredOutput).toBeUndefined();
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 90_000);
