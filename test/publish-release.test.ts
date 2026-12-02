@@ -27,6 +27,7 @@ interface Scenario {
 	uploadFails?: boolean;
 	assetsFailAt?: number;
 	draftType?: "boolean" | "string";
+	duplicates?: { id: number; tag: string; draft: boolean }[];
 }
 
 function uploads(log: string) {
@@ -70,6 +71,13 @@ async function run(scenario: Scenario) {
 		await writeFile(join(state, "tag"), "v1.0.0\n");
 		if (scenario.draftType)
 			await writeFile(join(state, "draft-type"), `${scenario.draftType}\n`);
+		if (scenario.duplicates?.length)
+			await writeFile(
+				join(state, "duplicates"),
+				`${scenario.duplicates
+					.map((dup) => `${dup.id}\t${dup.tag}\t${dup.draft}`)
+					.join("\n")}\n`,
+			);
 		const names = Object.keys(scenario.remote);
 		await writeFile(
 			join(state, "assets.list"),
@@ -114,7 +122,12 @@ async function run(scenario: Scenario) {
 				.text()
 				.catch(() => "")
 		).trim();
-		return { stdout, stderr, exitCode, log, assets, draft };
+		const contents: Record<string, string> = {};
+		for (const name of assets.split("\n").filter(Boolean))
+			contents[name] = await Bun.file(join(state, "assets", name))
+				.text()
+				.catch(() => "");
+		return { stdout, stderr, exitCode, log, assets, draft, contents };
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -348,4 +361,20 @@ test("rejects a release directory that contains a non-file entry", async () => {
 	expect(result.stderr).toContain("unexpected entry");
 	expect(result.stderr).toContain("nested");
 	expect(mutations(result.log)).toEqual([]);
+});
+
+test("refuses to publish when two releases share the tag", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: false,
+		remote: { binary: "published", "checksums.txt": "old" },
+		local: { binary: "new", "checksums.txt": "new" },
+		duplicates: [{ id: 43, tag: "v1.0.0", draft: true }],
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("multiple releases share tag v1.0.0");
+	expect(result.stderr).toContain("42");
+	expect(result.stderr).toContain("43");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.contents.binary).toBe("published");
 });

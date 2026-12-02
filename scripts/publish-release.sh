@@ -40,13 +40,21 @@ sort "$intended" > "$tmp/intended.sorted"
 # for a draft, so it cannot distinguish a draft from a missing release. An
 # empty, successful list is the only confirmed absence; a failed list stops.
 if ! "$gh" api --paginate "repos/{owner}/{repo}/releases?per_page=100" \
-	--jq '.[] | [.id, .tag_name] | @tsv' > "$tmp/releases.tsv" 2> "$tmp/lookup.err"; then
+	--jq '.[] | [.id, .tag_name, (.draft | tostring)] | @tsv' > "$tmp/releases.tsv" 2> "$tmp/lookup.err"; then
 	if [ -s "$tmp/lookup.err" ]; then
 		cat "$tmp/lookup.err" >&2
 	fi
 	fail "cannot list releases to determine the state of $tag"
 fi
-release_id=$(TAG="$tag" awk -F '\t' '$2 == ENVIRON["TAG"] { print $1; exit }' "$tmp/releases.tsv")
+matches=$(TAG="$tag" awk -F '\t' '$2 == ENVIRON["TAG"]' "$tmp/releases.tsv")
+matches_count=$(printf '%s\n' "$matches" | grep -c . || true)
+if [ "$matches_count" -gt 1 ]; then
+	# gh release upload/edit resolve a tag again and can pick the other release.
+	# With two releases on one tag no choice is safe, so stop before any mutation.
+	described=$(printf '%s\n' "$matches" | awk -F '\t' '{ printf "%s%s (draft=%s)", separator, $1, $3; separator = ", " }')
+	fail "multiple releases share tag $tag: $described; refusing to guess which one to publish"
+fi
+release_id=$(printf '%s\n' "$matches" | awk -F '\t' 'NF { print $1; exit }')
 if [ -z "$release_id" ]; then
 	# --verify-tag refuses to create the tag from a branch. Use the validated
 	# file list rather than the glob so every uploaded path was checked.

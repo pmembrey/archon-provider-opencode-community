@@ -41,7 +41,10 @@ case "$command" in
         if [ -f "$state/release.id" ]; then
           id=$(cat "$state/release.id")
         fi
-        printf '%s\t%s\n' "$id" "$(cat "$state/tag")"
+        printf '%s\t%s\t%s\n' "$id" "$(cat "$state/tag")" "$(tr -d '\n' < "$state/draft")"
+        if [ -f "$state/duplicates" ]; then
+          cat "$state/duplicates"
+        fi
         ;;
       'repos/'*'/releases/'[0-9]*)
         [ -f "$state/release" ] || {
