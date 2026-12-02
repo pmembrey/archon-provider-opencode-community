@@ -134,6 +134,10 @@ the evidence for each one:
   and from an indeterminate response. Only a successful, empty, draft-aware
   list is absence; read and validate the draft flag as a JSON boolean and use
   the resolved release ID for inventory reads.
+- A tag can carry both a draft and a published release. Resolve the tag to
+  exactly one release before any mutation; if more than one release shares the
+  tag, stop and name them instead of letting `gh release upload`/`edit` resolve
+  the tag again.
 - Validate every local entry once, including broken symlinks, and create the
   release from that validated list rather than a second glob.
 - Resolve a release tag to one commit SHA, build and publish from that SHA, and
