@@ -7,6 +7,7 @@ import {
 	truncateToolOutput,
 } from "@archon/provider-contract";
 import type {
+	SessionInboxItem,
 	SessionLogItem,
 	SessionStepEnded,
 	SessionStepFailed,
@@ -423,10 +424,52 @@ type Step = {
 	pending: Map<string, Block>;
 };
 
+const SUBAGENT_TOOL_NAMES = new Set(["subagent", "task"]);
+
+function childSessionID(input: unknown): string | undefined {
+	if (input === null || typeof input !== "object") return undefined;
+	const sessionID = (input as Record<string, unknown>).sessionID;
+	return typeof sessionID === "string" && sessionID ? sessionID : undefined;
+}
+
+// Another client can only send a user prompt. OpenCode-authored synthetics are
+// accepted only when they report a child session this turn actually started.
+function inboxItemInfo(
+	item: SessionInboxItem,
+	ownTurnToken: string | undefined,
+): { type: SessionInboxItem["type"]; own: boolean; childID?: string } {
+	if (item.type === "user") {
+		const metadata = item.payload.metadata;
+		const own =
+			ownTurnToken !== undefined &&
+			metadata !== null &&
+			typeof metadata === "object" &&
+			metadata.archonTurn === ownTurnToken;
+		return { type: item.type, own };
+	}
+	if (item.type === "synthetic") {
+		const metadata = item.payload.metadata;
+		const childID =
+			metadata !== null &&
+			typeof metadata === "object" &&
+			metadata.source === "subagent" &&
+			typeof metadata.childID === "string"
+				? metadata.childID
+				: undefined;
+		return { type: item.type, own: false, childID };
+	}
+	return { type: item.type, own: false };
+}
+
 export class ObservedTurn {
 	private readonly steps = new Map<string, Step>();
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
+	private readonly childSessions = new Set<string>();
+	private readonly inboxItems = new Map<
+		string,
+		ReturnType<typeof inboxItemInfo>
+	>();
 	private readonly text: string[] = [];
 	private readonly validate?: ValidateFunction;
 	private submitted = false;
@@ -441,6 +484,7 @@ export class ObservedTurn {
 		private readonly sessionId: string,
 		private readonly inboxId: string,
 		schema?: Record<string, unknown> | ValidateFunction,
+		private readonly ownTurnToken?: string,
 	) {
 		if (schema)
 			this.validate =
@@ -452,32 +496,67 @@ export class ObservedTurn {
 			this.done ||
 			!("data" in event) ||
 			event.data === null ||
-			typeof event.data !== "object" ||
-			!("sessionID" in event.data) ||
-			event.data.sessionID !== this.sessionId
+			typeof event.data !== "object"
 		)
 			return [];
+		const data = event.data;
+		// A subagent reports back through a synthetic item that names its child
+		// session. Remember children this turn started so the report is attributable.
+		if (event.type === "session.created" || event.type === "session.forked") {
+			if (
+				"parentID" in data &&
+				data.parentID === this.sessionId &&
+				"sessionID" in data
+			)
+				this.childSessions.add(String(data.sessionID));
+		}
+		if (!("sessionID" in data) || data.sessionID !== this.sessionId) return [];
 		// Durable events may be replayed. Live token deltas never reach Archon's whole-block stream.
 		if ("durable" in event) {
 			if (this.seenEvents.has(event.id)) return [];
 			this.seenEvents.add(event.id);
 		}
 		switch (event.type) {
-			case "session.inbox.enqueued":
-				if (event.data.inboxID === this.inboxId) this.submitted = true;
+			case "session.inbox.enqueued": {
+				const { inboxID, item } = event.data;
+				if (inboxID === this.inboxId) this.submitted = true;
+				else
+					this.inboxItems.set(inboxID, inboxItemInfo(item, this.ownTurnToken));
 				return [];
+			}
 			case "session.execution.started":
 				this.startedAfterSubmit = this.submitted;
 				return [];
-			case "session.inbox.delivered":
-				if (event.data.inboxID === this.inboxId) this.delivered = true;
-				else if (this.delivered)
-					return this.close({
-						class: "unknown",
-						evidence: "OpenCode delivered another inbox item during this turn",
-					});
-				else this.startedAfterSubmit = false;
-				return [];
+			case "session.inbox.delivered": {
+				const { inboxID } = event.data;
+				if (inboxID === this.inboxId) {
+					this.delivered = true;
+					return [];
+				}
+				if (!this.delivered) {
+					this.startedAfterSubmit = false;
+					return [];
+				}
+				const item = this.inboxItems.get(inboxID);
+				// Accept only a prompt this turn tagged itself or a report from a child
+				// session this turn started. An untagged synthetic, a compaction or a
+				// prompt from another client invalidates the turn.
+				if (item?.own) return [];
+				if (item?.childID && this.childSessions.has(item.childID)) return [];
+				const origin = !item
+					? "unrecorded"
+					: item.childID
+						? "unverified child report"
+						: item.type === "user"
+							? "another client"
+							: "unattributed";
+				return this.close({
+					class: "unknown",
+					evidence: item
+						? `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, type: ${item.type}, origin: ${origin})`
+						: `OpenCode delivered another inbox item during this turn (inbox ${inboxID}, origin: ${origin})`,
+				});
+			}
 			case "session.inbox.cancelled":
 				return event.data.inboxID === this.inboxId
 					? this.close(
@@ -632,7 +711,22 @@ export class ObservedTurn {
 				exitCode,
 			);
 		}
-		if (this.validate && tool.name === STRUCTURED_TOOL)
+		// A resumed parent reuses an existing child by session ID instead of creating
+		// or forking one. Only a successful call confirms that the child is live for
+		// this turn; a rejected follow-up must not attribute a delayed old report.
+		if (
+			event.type === "session.tool.success" &&
+			SUBAGENT_TOOL_NAMES.has(tool.name)
+		) {
+			const childID = childSessionID(event.data.metadata);
+			if (childID) this.childSessions.add(childID);
+		}
+		// A retry accepted mid-turn must not replace the result Archon already has.
+		if (
+			this.validate &&
+			tool.name === STRUCTURED_TOOL &&
+			this.structured === undefined
+		)
 			this.structured = tool.input;
 		return closeTool(tool, "completed", content, exitCode);
 	}

@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import type { SessionEventDurable, V2Event } from "@opencode/client";
+import type {
+	SessionEventDurable,
+	SessionInboxItem,
+	V2Event,
+} from "@opencode/client";
+import { STRUCTURED_TOOL } from "../src/constants";
 import {
 	aggregateUsage,
 	compileOutputSchema,
@@ -35,6 +40,8 @@ const usage = {
 };
 const deliver = (id = "submitted") =>
 	event("session.inbox.delivered", { sessionID, inboxID: id });
+const enqueue = (id: string, item: SessionInboxItem) =>
+	event("session.inbox.enqueued", { sessionID, inboxID: id, item });
 const start = (id = assistantMessageID) =>
 	event("session.step.started", {
 		sessionID,
@@ -59,6 +66,13 @@ const begin = (schema?: Record<string, unknown>) => {
 };
 const inputStart = (id: string, name: string) =>
 	event("session.tool.input.started", { ...owner, id, name });
+const progress = (id: string, metadata: Record<string, unknown>) =>
+	({
+		type: "session.tool.progress",
+		data: { ...owner, id, metadata },
+		id: String(++seq),
+		created: seq,
+	}) as unknown as V2Event;
 const called = (id: string, input: Record<string, unknown>) =>
 	event("session.tool.called", { ...owner, id, input, executed: false });
 const success = (id: string, output: string) =>
@@ -67,6 +81,18 @@ const success = (id: string, output: string) =>
 		id,
 		executed: false,
 		content: [{ type: "text", text: output }],
+	});
+const successWith = (
+	id: string,
+	output: string,
+	metadata: { sessionID: string },
+) =>
+	event("session.tool.success", {
+		...owner,
+		id,
+		executed: false,
+		content: [{ type: "text", text: output }],
+		metadata,
 	});
 const failure = (id: string, type: string) =>
 	event("session.tool.failed", {
@@ -381,14 +407,257 @@ test("a setup failure before inbox delivery is attributed only after enqueue and
 	});
 });
 
-test("a second inbox delivery ends attribution without accepting its future assistant steps", () => {
+test("another client's inbox item ends attribution and is named in the evidence", () => {
 	const turn = begin();
+	turn.accept(
+		enqueue("unrelated", {
+			type: "user",
+			payload: { text: "typed into a terminal" },
+			delivery: "queue",
+		}),
+	);
 	expect(turn.accept(deliver("unrelated"))[0]).toMatchObject({
 		type: "result",
 		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox unrelated, type: user, origin: another client)",
+		],
 	});
 	expect(turn.accept(start("someone-else"))).toEqual([]);
 	expect(turn.accept(text("unrelated answer", "someone-else"))).toEqual([]);
+});
+
+test("an unrecorded second delivery fails closed and says its origin is unknown", () => {
+	const turn = begin();
+	expect(turn.accept(deliver("mystery"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox mystery, origin: unrecorded)",
+		],
+	});
+});
+
+const childCreated = (id: string, parent = sessionID) =>
+	event("session.created", {
+		sessionID: id,
+		parentID: parent,
+		projectID: "project",
+		location: { directory: "/work" },
+		slug: "child",
+		version: "2.4.3",
+	});
+const childReport = (id: string, childID: string, source = "subagent") =>
+	enqueue(id, {
+		type: "synthetic",
+		payload: {
+			text: `<background-result kind="subagent" sessionID="${childID}">done</background-result>`,
+			description: "child task",
+			metadata: { source, childID, state: "completed" },
+		},
+		delivery: "steer",
+	});
+
+test("a report from a child session this turn started keeps the turn open", () => {
+	const turn = begin();
+	turn.accept(childCreated("child-1"));
+	turn.accept(childReport("report", "child-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after the child report", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after the child report" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		sessionId: sessionID,
+		text: "after the child report",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a report from a child reused by a subagent call keeps the turn open", () => {
+	const turn = begin();
+	turn.accept(inputStart("reuse", "subagent"));
+	turn.accept(
+		called("reuse", {
+			agent: "explore",
+			description: "ask again",
+			prompt: "second question",
+			sessionID: "child-existing",
+		}),
+	);
+	turn.accept(
+		successWith("reuse", "working in the background", {
+			sessionID: "child-existing",
+		}),
+	);
+	turn.accept(childReport("report", "child-existing"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after reused child", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after reused child" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		text: "after reused child",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a failed subagent call does not attribute the child it named", () => {
+	const turn = begin();
+	turn.accept(inputStart("reuse", "subagent"));
+	turn.accept(
+		called("reuse", {
+			agent: "unavailable",
+			description: "ask again",
+			prompt: "second question",
+			sessionID: "child-from-earlier-work",
+		}),
+	);
+	turn.accept(progress("reuse", { sessionID: "child-from-earlier-work" }));
+	turn.accept(failure("reuse", "Unknown agent"));
+	turn.accept(childReport("report", "child-from-earlier-work"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
+		],
+	});
+});
+
+test("only a subagent tool attributes a reused child session", () => {
+	const turn = begin();
+	turn.accept(inputStart("read", "read"));
+	turn.accept(called("read", { sessionID: "not-a-child" }));
+	turn.accept(successWith("read", "content", { sessionID: "not-a-child" }));
+	turn.accept(childReport("report", "not-a-child"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
+		],
+	});
+});
+
+test("a synthetic naming a child this turn did not start fails as unverified", () => {
+	const turn = begin();
+	turn.accept(childCreated("child-of-another-parent", "another-parent"));
+	turn.accept(childReport("report", "child-of-another-parent"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified child report)",
+		],
+	});
+	const unrecorded = begin();
+	expect(unrecorded.accept(deliver("unknown-child"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox unknown-child, origin: unrecorded)",
+		],
+	});
+});
+
+test("an unattributed synthetic, compaction or move delivery ends the turn", () => {
+	for (const [id, item] of [
+		[
+			"synthetic",
+			{ type: "synthetic", payload: { text: "continue" }, delivery: "steer" },
+		],
+		["compact", { type: "compaction", payload: {}, delivery: "queue" }],
+		[
+			"move",
+			{
+				type: "move",
+				payload: { location: {}, projectID: "p" },
+				delivery: "queue",
+			},
+		],
+	] as const) {
+		const turn = begin();
+		turn.accept(enqueue(id, item as SessionInboxItem));
+		expect(turn.accept(deliver(id))[0]).toMatchObject({
+			type: "result",
+			isError: true,
+			errors: [
+				`OpenCode delivered another inbox item during this turn (inbox ${id}, type: ${item.type}, origin: unattributed)`,
+			],
+		});
+		expect(turn.done).toBe(true);
+	}
+});
+
+test("the first successful structured submission stays final", () => {
+	const schema = {
+		type: "object",
+		properties: { answer: { type: "integer" } },
+		required: ["answer"],
+		additionalProperties: false,
+	};
+	const turn = begin(schema);
+	for (const [id, input] of [
+		["out-first", { answer: 1 }],
+		["out-retry", { answer: 2 }],
+	] as const) {
+		turn.accept(inputStart(id, STRUCTURED_TOOL));
+		turn.accept(called(id, input));
+		turn.accept(success(id, "recorded"));
+	}
+	expect(turn.accept(end())[0]).toMatchObject({
+		type: "result",
+		structuredOutput: { answer: 1 },
+	});
+	expect(turn.accept(end())).toEqual([]);
+});
+
+test("a prompt tagged with this turn's token is the plugin's own retry and is accepted", () => {
+	const turn = new ObservedTurn(
+		sessionID,
+		"submitted",
+		undefined,
+		"turn-token",
+	);
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(
+		enqueue("retry", {
+			type: "user",
+			payload: { text: "same prompt", metadata: { archonTurn: "turn-token" } },
+			delivery: "queue",
+		}),
+	);
+	expect(turn.accept(deliver("retry"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("an untagged user item still fails after an accepted child report", () => {
+	const turn = begin();
+	turn.accept(childCreated("child-1"));
+	turn.accept(childReport("report", "child-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	turn.accept(
+		enqueue("foreign", {
+			type: "user",
+			payload: { text: "another client" },
+			delivery: "queue",
+		}),
+	);
+	expect(turn.accept(deliver("foreign"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox foreign, type: user, origin: another client)",
+		],
+	});
 });
 
 test("native RPC error tags distinguish missing models, rejected credentials and vendor throttling without HTTP status", () => {

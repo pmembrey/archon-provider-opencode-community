@@ -397,17 +397,18 @@ test("structured turn state is isolated per session", async () => {
 		prompt("t", "t1");
 		enterContext("t", ["t1"]);
 		expect((await send("t")).tool_choice).toBe("required");
-		prompt("t", "t-follow");
 		await expect(run!({ count: 7 }, { sessionID: "t" })).resolves.toMatchObject(
 			{ content: expect.stringContaining("submitted") },
 		);
+		// A tagged retry delivered while the turn is finishing must not reopen a
+		// submitted result: Archon keeps the first answer.
+		prompt("t", "t-follow");
 		const taggedDelivery = enterContext("t", ["t-follow"]);
-		expect(taggedDelivery.tools).toHaveProperty(name);
-		expect((await send("t")).tool_choice).toBe("required");
-		await expect(run!({ count: 8 }, { sessionID: "t" })).resolves.toMatchObject(
-			{ content: expect.stringContaining("submitted") },
+		expect(taggedDelivery.tools).toEqual({});
+		expect(taggedDelivery.system.map((part) => part.text)).toContain(
+			"The final result has been submitted. Finish the turn now.",
 		);
-		await expect(run!({ count: 9 }, { sessionID: "t" })).rejects.toThrow(
+		await expect(run!({ count: 8 }, { sessionID: "t" })).rejects.toThrow(
 			/inactive/,
 		);
 
