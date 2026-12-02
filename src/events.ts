@@ -432,12 +432,36 @@ function childSessionID(input: unknown): string | undefined {
 	return typeof sessionID === "string" && sessionID ? sessionID : undefined;
 }
 
+function shellJobID(metadata: unknown): string | undefined {
+	if (metadata === null || typeof metadata !== "object") return undefined;
+	const record = metadata as Record<string, unknown>;
+	for (const key of ["shellID", "jobID"]) {
+		const value = record[key];
+		if (typeof value === "string" && value) return value;
+	}
+	return undefined;
+}
+
+function startsInBackground(input: unknown): boolean {
+	return (
+		input !== null &&
+		typeof input === "object" &&
+		(input as Record<string, unknown>).background === true
+	);
+}
+
 // Another client can only send a user prompt. OpenCode-authored synthetics are
-// accepted only when they report a child session this turn actually started.
+// accepted only when they report a child session or a background job this turn
+// actually started.
 function inboxItemInfo(
 	item: SessionInboxItem,
 	ownTurnToken: string | undefined,
-): { type: SessionInboxItem["type"]; own: boolean; childID?: string } {
+): {
+	type: SessionInboxItem["type"];
+	own: boolean;
+	childID?: string;
+	shellID?: string;
+} {
 	if (item.type === "user") {
 		const metadata = item.payload.metadata;
 		const own =
@@ -448,15 +472,18 @@ function inboxItemInfo(
 		return { type: item.type, own };
 	}
 	if (item.type === "synthetic") {
-		const metadata = item.payload.metadata;
+		const metadata =
+			item.payload.metadata !== null &&
+			typeof item.payload.metadata === "object"
+				? (item.payload.metadata as Record<string, unknown>)
+				: undefined;
 		const childID =
-			metadata !== null &&
-			typeof metadata === "object" &&
-			metadata.source === "subagent" &&
-			typeof metadata.childID === "string"
+			metadata?.source === "subagent" && typeof metadata.childID === "string"
 				? metadata.childID
 				: undefined;
-		return { type: item.type, own: false, childID };
+		const shellID =
+			metadata?.source === "shell" ? shellJobID(metadata) : undefined;
+		return { type: item.type, own: false, childID, shellID };
 	}
 	return { type: item.type, own: false };
 }
@@ -466,6 +493,7 @@ export class ObservedTurn {
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
+	private readonly backgroundShells = new Set<string>();
 	private readonly inboxItems = new Map<
 		string,
 		ReturnType<typeof inboxItemInfo>
@@ -543,13 +571,16 @@ export class ObservedTurn {
 				// prompt from another client invalidates the turn.
 				if (item?.own) return [];
 				if (item?.childID && this.childSessions.has(item.childID)) return [];
+				if (item?.shellID && this.backgroundShells.has(item.shellID)) return [];
 				const origin = !item
 					? "unrecorded"
 					: item.childID
 						? "unverified child report"
-						: item.type === "user"
-							? "another client"
-							: "unattributed";
+						: item.shellID
+							? "unverified background job"
+							: item.type === "user"
+								? "another client"
+								: "unattributed";
 				return this.close({
 					class: "unknown",
 					evidence: item
@@ -720,6 +751,16 @@ export class ObservedTurn {
 		) {
 			const childID = childSessionID(event.data.metadata);
 			if (childID) this.childSessions.add(childID);
+		}
+		// A background shell job reports its result into the same session. Only a
+		// successful call that asked for the background attributes that report.
+		if (
+			event.type === "session.tool.success" &&
+			tool.name === "shell" &&
+			startsInBackground(tool.input)
+		) {
+			const shellID = shellJobID(event.data.metadata);
+			if (shellID) this.backgroundShells.add(shellID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (

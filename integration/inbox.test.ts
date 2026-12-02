@@ -382,3 +382,145 @@ test("a resumed parent accepts a report from the child it reuses", async () => {
 		},
 	);
 }, 90_000);
+
+// A background shell job reports its result into the same session. The report
+// must be attributed to the turn that started the job, not treated as a foreign
+// inbox item.
+test("a background shell job's report does not end the turn", async () => {
+	let submitReady = false;
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			// After a submission the plugin removes every tool and starts a final
+			// text step; that request must not advance the script.
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"shell",
+					{
+						command: "sleep 2; echo done",
+						background: true,
+						description: "run the tests",
+					},
+					"bg",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 5", description: "keep working" },
+					"hold",
+				);
+			if (!submitReady) {
+				submitReady = true;
+				return callTool(
+					req,
+					STRUCTURED_TOOL,
+					{ value: "tests passed" },
+					"submit-result",
+				);
+			}
+			return answer(req, "done");
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Background job",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the tests in the background and keep working",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const shellSuccessIDs: string[] = [];
+						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id
+							) {
+								const shellID = value.data.metadata?.shellID;
+								if (typeof shellID === "string") shellSuccessIDs.push(shellID);
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic"
+							) {
+								const metadata = value.data.item.payload.metadata;
+								if (metadata?.source === "shell") {
+									shellReportID = value.data.inboxID;
+									shellReportMetadata = metadata;
+								}
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(deliveredMidTurn).toBe(true);
+						expect(shellReportMetadata).toMatchObject({
+							source: "shell",
+							state: "completed",
+						});
+						expect(shellSuccessIDs).toContain(
+							shellReportMetadata?.shellID as string,
+						);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "tests passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
