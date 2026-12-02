@@ -373,3 +373,128 @@ process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
 		await rm(dir, { recursive: true, force: true });
 	}
 }, 12000);
+
+test("model discovery retries a pre-address startup exit once", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-retry-"));
+	try {
+		const starts = join(dir, "starts");
+		const cold = join(dir, "cold");
+		const exe = join(dir, "opencode");
+		await writeFile(
+			exe,
+			`#!${process.execPath}
+import { appendFileSync, mkdirSync } from 'node:fs';
+appendFileSync(${JSON.stringify(starts)}, 'start\\n');
+try { mkdirSync(${JSON.stringify(cold)}); process.exit(1); } catch {}
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid})});
+console.log(JSON.stringify({url:server.url.origin}));
+process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
+		);
+		await chmod(exe, 0o755);
+		const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+		expect(
+			await withService(cwd, env, undefined, async () => "discovered", {
+				retryStartup: true,
+			}),
+		).toBe("discovered");
+		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(2);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("a scope or catalog error after startup does not start another service", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-retry-"));
+	try {
+		const starts = join(dir, "starts");
+		const exe = join(dir, "opencode");
+		await writeFile(
+			exe,
+			`#!${process.execPath}
+import { appendFileSync } from 'node:fs';
+appendFileSync(${JSON.stringify(starts)}, 'start\\n');
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid})});
+console.log(JSON.stringify({url:server.url.origin}));
+process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
+		);
+		await chmod(exe, 0o755);
+		const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+		await expect(
+			withService(
+				cwd,
+				env,
+				undefined,
+				async () => {
+					throw new Error("catalog failed");
+				},
+				{ retryStartup: true },
+			),
+		).rejects.toThrow("catalog failed");
+		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(1);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("a cancelled startup does not retry", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-retry-"));
+	try {
+		const starts = join(dir, "starts");
+		const exe = join(dir, "opencode");
+		await writeFile(
+			exe,
+			`#!/bin/sh
+printf 'start\\n' >> "$ARCHON_STARTS"
+cat >/dev/null
+`,
+		);
+		await chmod(exe, 0o755);
+		const env = {
+			...process.env,
+			PATH: `${dir}:${process.env.PATH}`,
+			ARCHON_STARTS: starts,
+		};
+		const controller = new AbortController();
+		const pending = withService(
+			cwd,
+			env,
+			controller.signal,
+			async () => "unreachable",
+			{ retryStartup: true },
+		);
+		setTimeout(() => controller.abort(new Error("cancelled")), 200);
+		await expect(pending).rejects.toThrow("cancelled");
+		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(1);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("a startup that never publishes an address is not retried", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-retry-"));
+	try {
+		const starts = join(dir, "starts");
+		const exe = join(dir, "opencode");
+		await writeFile(
+			exe,
+			`#!/bin/sh
+printf 'start\\n' >> "$ARCHON_STARTS"
+echo 'not an address'
+`,
+		);
+		await chmod(exe, 0o755);
+		const env = {
+			...process.env,
+			PATH: `${dir}:${process.env.PATH}`,
+			ARCHON_STARTS: starts,
+		};
+		await expect(
+			withService(cwd, env, undefined, async () => "unreachable", {
+				retryStartup: true,
+			}),
+		).rejects.toThrow();
+		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(1);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
