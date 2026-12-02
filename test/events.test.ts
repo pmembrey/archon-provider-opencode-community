@@ -447,6 +447,25 @@ const childCreated = (id: string, parent = sessionID) =>
 		slug: "child",
 		version: "2.4.3",
 	});
+const shellStarted = (
+	id: string,
+	shell: { sessionID?: string; callID?: string } = {},
+) =>
+	({
+		type: "shell.created",
+		data: {
+			info: {
+				id,
+				status: "running",
+				metadata: {
+					sessionID: shell.sessionID ?? sessionID,
+					...(shell.callID === undefined ? {} : { callID: shell.callID }),
+				},
+			},
+		},
+		id: String(++seq),
+		created: seq,
+	}) as unknown as V2Event;
 const shellReport = (id: string, shellID: string) =>
 	enqueue(id, {
 		type: "synthetic",
@@ -568,7 +587,10 @@ test("a background shell job's report keeps the turn open", () => {
 		called("bg", { command: "sleep 5; echo done", background: true }),
 	);
 	turn.accept(
-		successWith("bg", "Command moved to the background", { shellID: "sh-1" }),
+		successWith("bg", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-1",
+		}),
 	);
 	turn.accept(shellReport("report", "sh-1"));
 	expect(turn.accept(deliver("report"))).toEqual([]);
@@ -583,6 +605,62 @@ test("a background shell job's report keeps the turn open", () => {
 		text: "after the job",
 	});
 	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a foreground shell that times out is attributed like a background job", () => {
+	const turn = begin();
+	turn.accept(inputStart("timeout", "shell"));
+	turn.accept(called("timeout", { command: "sleep 2", timeout: 100 }));
+	turn.accept(
+		successWith("timeout", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-timeout",
+		}),
+	);
+	turn.accept(shellReport("report", "sh-timeout"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a Code Mode shell is attributed through its shell.created event", () => {
+	const turn = begin();
+	turn.accept(inputStart("code-mode-shell", "execute"));
+	turn.accept(shellStarted("sh-code", { callID: "code-mode-shell" }));
+	turn.accept(shellReport("report", "sh-code"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a shell.created from another call is not attributed", () => {
+	const turn = begin();
+	turn.accept(inputStart("our-call", "execute"));
+	turn.accept(shellStarted("sh-foreign", { callID: "another-call" }));
+	turn.accept(shellReport("report", "sh-foreign"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a shell.created without a call ID is attributed by session", () => {
+	const turn = begin();
+	turn.accept(shellStarted("sh-legacy"));
+	turn.accept(shellReport("report", "sh-legacy"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+});
+
+test("a shell.created for a different session is not attributed", () => {
+	const turn = begin();
+	turn.accept(shellStarted("sh-other-session", { sessionID: "other" }));
+	turn.accept(shellReport("report", "sh-other-session"));
+	expect(turn.accept(deliver("report"))[0]).toMatchObject({
+		type: "result",
+		isError: true,
+	});
 });
 
 test("a foreground shell call does not attribute a background job report", () => {
@@ -628,7 +706,10 @@ test("a background job report after the first result keeps that result final", (
 	for (const e of [
 		inputStart("bg", "shell"),
 		called("bg", { command: "sleep 5", background: true }),
-		successWith("bg", "Command moved to the background", { shellID: "sh-1" }),
+		successWith("bg", "Command moved to the background", {
+			status: "running",
+			shellID: "sh-1",
+		}),
 		inputStart("out", STRUCTURED_TOOL),
 		called("out", { answer: 1 }),
 		success("out", "recorded"),

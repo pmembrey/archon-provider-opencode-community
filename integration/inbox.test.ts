@@ -524,3 +524,260 @@ test("a background shell job's report does not end the turn", async () => {
 		},
 	);
 }, 60_000);
+
+// A foreground command that exceeds its timeout is moved to the background and
+// reports its result later. The requested input did not ask for the background,
+// so the running status from the successful call has to attribute it.
+test("a foreground shell that times out is attributed to the turn", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 2; echo done", timeout: 100 },
+					"timeout",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 5", description: "keep working" },
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "timeout passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Timed-out shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run sleep with a short timeout and keep working",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const runningShellIDs: string[] = [];
+						let shellReportID: string | undefined;
+						let shellReportMetadata: Record<string, unknown> | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id &&
+								value.data.metadata?.status === "running"
+							) {
+								const shellID = value.data.metadata.shellID;
+								if (typeof shellID === "string") runningShellIDs.push(shellID);
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic"
+							) {
+								const metadata = value.data.item.payload.metadata;
+								if (metadata?.source === "shell") {
+									shellReportID = value.data.inboxID;
+									shellReportMetadata = metadata;
+								}
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(deliveredMidTurn).toBe(true);
+						expect(runningShellIDs).toContain(
+							shellReportMetadata?.shellID as string,
+						);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "timeout passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+	);
+}, 60_000);
+
+// A shell run through Code Mode names the execute tool, not shell, in the
+// tool-success event. The native shell.created event names the enclosing call.
+test("a Code Mode shell is attributed through shell.created", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'return await tools.shell({ command: "sleep 2; echo done", timeout: 100 });',
+					},
+					"code-mode-shell",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 3000) {} return "waited";',
+					},
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "code mode passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Code Mode shell",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the tests through Code Mode with a short timeout",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						const createdCalls: (string | undefined)[] = [];
+						let shellReportID: string | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								30_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (value.type === "shell.created") {
+								const info = (
+									value.data as unknown as {
+										info?: {
+											id?: string;
+											metadata?: { sessionID?: string; callID?: string };
+										};
+									}
+								).info;
+								if (info?.metadata?.sessionID === session.id)
+									createdCalls.push(info.metadata.callID);
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "shell"
+							)
+								shellReportID = value.data.inboxID;
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === shellReportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(createdCalls).toContain("code-mode-shell");
+						expect(deliveredMidTurn).toBe(true);
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "code mode passed",
+						});
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 60_000);

@@ -442,12 +442,27 @@ function shellJobID(metadata: unknown): string | undefined {
 	return undefined;
 }
 
-function startsInBackground(input: unknown): boolean {
-	return (
-		input !== null &&
-		typeof input === "object" &&
-		(input as Record<string, unknown>).background === true
-	);
+function shellCreated(data: unknown):
+	| {
+			id: string;
+			sessionID: string;
+			callID?: string;
+	  }
+	| undefined {
+	if (data === null || typeof data !== "object") return undefined;
+	const info = (data as Record<string, unknown>).info;
+	if (info === null || typeof info !== "object") return undefined;
+	const record = info as Record<string, unknown>;
+	const metadata = record.metadata;
+	if (metadata === null || typeof metadata !== "object") return undefined;
+	const meta = metadata as Record<string, unknown>;
+	if (typeof record.id !== "string" || typeof meta.sessionID !== "string")
+		return undefined;
+	return {
+		id: record.id,
+		sessionID: meta.sessionID,
+		callID: typeof meta.callID === "string" ? meta.callID : undefined,
+	};
 }
 
 // Another client can only send a user prompt. OpenCode-authored synthetics are
@@ -494,6 +509,7 @@ export class ObservedTurn {
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
 	private readonly backgroundShells = new Set<string>();
+	private readonly toolCallIDs = new Set<string>();
 	private readonly inboxItems = new Map<
 		string,
 		ReturnType<typeof inboxItemInfo>
@@ -528,6 +544,19 @@ export class ObservedTurn {
 		)
 			return [];
 		const data = event.data;
+		// A background shell reports its result through a synthetic item. The shell
+		// itself is announced before it runs: 2.4 names the call that produced it,
+		// 2.3 only names the session, so that version falls back to session scope.
+		if (event.type === "shell.created") {
+			const shell = shellCreated(data);
+			if (
+				shell &&
+				shell.sessionID === this.sessionId &&
+				(shell.callID === undefined || this.toolCallIDs.has(shell.callID))
+			)
+				this.backgroundShells.add(shell.id);
+			return [];
+		}
 		// A subagent reports back through a synthetic item that names its child
 		// session. Remember children this turn started so the report is attributable.
 		if (event.type === "session.created" || event.type === "session.forked") {
@@ -682,6 +711,7 @@ export class ObservedTurn {
 			}
 			case "session.tool.input.started": {
 				const { id, name } = event.data;
+				this.toolCallIDs.add(id);
 				if (!step.tools.has(id)) {
 					// Model providers may restart their tool-call numbering at each step.
 					let unique = id;
@@ -752,15 +782,13 @@ export class ObservedTurn {
 			const childID = childSessionID(event.data.metadata);
 			if (childID) this.childSessions.add(childID);
 		}
-		// A background shell job reports its result into the same session. Only a
-		// successful call that asked for the background attributes that report.
-		if (
-			event.type === "session.tool.success" &&
-			tool.name === "shell" &&
-			startsInBackground(tool.input)
-		) {
+		// A background shell job reports its result into the same session. A shell
+		// that timed out in the foreground moves to the background too, so the
+		// running status (not the requested input) marks a job that will report.
+		if (event.type === "session.tool.success" && tool.name === "shell") {
+			const status = event.data.metadata?.status;
 			const shellID = shellJobID(event.data.metadata);
-			if (shellID) this.backgroundShells.add(shellID);
+			if (status === "running" && shellID) this.backgroundShells.add(shellID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (
