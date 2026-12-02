@@ -21,70 +21,78 @@ shift
 
 case "$command" in
   api)
-    include=0
     filter=
     endpoint=
     while [ $# -gt 0 ]; do
       case "$1" in
-        -i|--include) include=1; shift ;;
+        --paginate) shift ;;
         --jq) filter=$2; shift 2 ;;
         *) endpoint=$1; shift ;;
       esac
     done
     case "$endpoint" in
-      repos/*/releases/tags/*) ;;
+      'repos/'*'/releases?per_page=100')
+        if [ -f "$state/lookup.fail" ]; then
+          echo "fake-gh: unable to list releases" >&2
+          exit 1
+        fi
+        [ -f "$state/release" ] || exit 0
+        id=42
+        if [ -f "$state/release.id" ]; then
+          id=$(cat "$state/release.id")
+        fi
+        printf '%s\t%s\n' "$id" "$(cat "$state/tag")"
+        ;;
+      'repos/'*'/releases/'[0-9]*)
+        [ -f "$state/release" ] || {
+          echo "gh: Not Found (HTTP 404)" >&2
+          exit 1
+        }
+        case "$filter" in
+          *'draft | type'*)
+            if [ -f "$state/draft.fail" ]; then
+              echo "gh: Server Error (HTTP 500)" >&2
+              exit 1
+            fi
+            draft_type=boolean
+            if [ -f "$state/draft-type" ]; then
+              draft_type=$(cat "$state/draft-type")
+            fi
+            if [ "$draft_type" != "boolean" ]; then
+              echo "gh: release draft flag is not a boolean" >&2
+              exit 1
+            fi
+            cat "$state/draft"
+            ;;
+          '.assets[].name')
+            if [ -f "$state/assets.fail" ]; then
+              echo "gh: Server Error (HTTP 500)" >&2
+              exit 1
+            fi
+            if [ -f "$state/assets.fail-at" ]; then
+              calls=0
+              if [ -f "$state/assets.calls" ]; then
+                calls=$(cat "$state/assets.calls")
+              fi
+              calls=$((calls + 1))
+              printf '%s\n' "$calls" > "$state/assets.calls"
+              if [ "$calls" -ge "$(cat "$state/assets.fail-at")" ]; then
+                echo "gh: Server Error (HTTP 500)" >&2
+                exit 1
+              fi
+            fi
+            if [ -f "$state/assets.list" ]; then
+              cat "$state/assets.list"
+            fi
+            ;;
+          *)
+            echo "fake-gh: unsupported jq filter $filter" >&2
+            exit 1
+            ;;
+        esac
+        ;;
       *)
         echo "fake-gh: unsupported endpoint $endpoint" >&2
-        exit 1
-        ;;
-    esac
-    if [ "$include" -eq 1 ]; then
-      if [ -f "$state/lookup.fail" ]; then
-        echo "fake-gh: unable to reach api.github.com" >&2
-        exit 1
-      fi
-      if [ ! -f "$state/release" ]; then
-        printf 'HTTP/2.0 404 Not Found\n\n{"message":"Not Found"}\n'
-        exit 1
-      fi
-      printf 'HTTP/2.0 200 OK\n\n{"draft":%s}\n' "$(tr -d '\n' < "$state/draft")"
-      exit 0
-    fi
-    [ -f "$state/release" ] || {
-      echo "gh: Not Found (HTTP 404)" >&2
-      exit 1
-    }
-    case "$filter" in
-      '.draft')
-        if [ -f "$state/draft.fail" ]; then
-          echo "gh: Server Error (HTTP 500)" >&2
-          exit 1
-        fi
-        cat "$state/draft"
-        ;;
-      '.assets[].name')
-        if [ -f "$state/assets.fail" ]; then
-          echo "gh: Server Error (HTTP 500)" >&2
-          exit 1
-        fi
-        if [ -f "$state/assets.fail-at" ]; then
-          calls=0
-          if [ -f "$state/assets.calls" ]; then
-            calls=$(cat "$state/assets.calls")
-          fi
-          calls=$((calls + 1))
-          printf '%s\n' "$calls" > "$state/assets.calls"
-          if [ "$calls" -ge "$(cat "$state/assets.fail-at")" ]; then
-            echo "gh: Server Error (HTTP 500)" >&2
-            exit 1
-          fi
-        fi
-        if [ -f "$state/assets.list" ]; then
-          cat "$state/assets.list"
-        fi
-        ;;
-      *)
-        echo "fake-gh: unsupported jq filter $filter" >&2
         exit 1
         ;;
     esac

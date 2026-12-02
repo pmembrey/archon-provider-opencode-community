@@ -13,7 +13,6 @@ set -eu
 tag=${1:?Usage: scripts/publish-release.sh <tag> <release-dir>}
 release=${2:?Usage: scripts/publish-release.sh <tag> <release-dir>}
 gh=${GH_BIN:-gh}
-endpoint="repos/{owner}/{repo}/releases/tags/$tag"
 
 fail() {
 	echo "publish-release: $*" >&2
@@ -30,32 +29,41 @@ trap 'rm -rf "$tmp"' EXIT
 intended="$tmp/intended.txt"
 : > "$intended"
 for entry in "$release"/*; do
-	[ -e "$entry" ] || continue
+	[ -e "$entry" ] || [ -L "$entry" ] || continue
 	[ -f "$entry" ] || fail "unexpected entry in $release: $(basename "$entry")"
 	printf '%s\n' "$(basename "$entry")" >> "$intended"
 done
 [ -s "$intended" ] || fail "no assets in $release"
 sort "$intended" > "$tmp/intended.sorted"
 
-# 1. Look up the release by tag. 404 is confirmed absence; anything else is
-# indeterminate and must not create, upload, or edit anything.
-"$gh" api -i "$endpoint" > "$tmp/release.http" 2> "$tmp/lookup.err" || true
-status=$(head -n 1 "$tmp/release.http" 2>/dev/null | tr -d '\r' | awk '{print $2}')
-if [ "$status" = "404" ]; then
-	# --verify-tag refuses to create the tag from a branch.
-	"$gh" release create "$tag" "$release"/* --verify-tag --generate-notes --title "$tag"
-	exit 0
-fi
-if [ "$status" != "200" ]; then
+# 1. List releases including drafts. The release-by-tag endpoint returns 404
+# for a draft, so it cannot distinguish a draft from a missing release. An
+# empty, successful list is the only confirmed absence; a failed list stops.
+if ! "$gh" api --paginate "repos/{owner}/{repo}/releases?per_page=100" \
+	--jq '.[] | [.id, .tag_name] | @tsv' > "$tmp/releases.tsv" 2> "$tmp/lookup.err"; then
 	if [ -s "$tmp/lookup.err" ]; then
 		cat "$tmp/lookup.err" >&2
 	fi
-	fail "cannot determine release state for $tag; no HTTP 200 or 404 from the GitHub API"
+	fail "cannot list releases to determine the state of $tag"
+fi
+release_id=$(TAG="$tag" awk -F '\t' '$2 == ENVIRON["TAG"] { print $1; exit }' "$tmp/releases.tsv")
+if [ -z "$release_id" ]; then
+	# --verify-tag refuses to create the tag from a branch. Use the validated
+	# file list rather than the glob so every uploaded path was checked.
+	set -- "$tag"
+	while IFS= read -r name; do
+		set -- "$@" "$release/$name"
+	done < "$intended"
+	"$gh" release create "$@" --verify-tag --generate-notes --title "$tag"
+	exit 0
 fi
 
-# 2. The draft flag decides which publication path runs. A missing or
-# malformed value cannot be treated as a public release.
-if ! "$gh" api "$endpoint" --jq '.draft' > "$tmp/draft" 2> "$tmp/draft.err"; then
+# 2. The draft flag decides which publication path runs. jq validates the JSON
+# type before the value is converted to shell text: the string "false" must not
+# pass as the boolean false.
+if ! "$gh" api "repos/{owner}/{repo}/releases/$release_id" \
+	--jq 'if (.draft | type) == "boolean" then (.draft | tostring) else error("release draft flag is not a boolean") end' \
+	> "$tmp/draft" 2> "$tmp/draft.err"; then
 	if [ -s "$tmp/draft.err" ]; then
 		cat "$tmp/draft.err" >&2
 	fi
@@ -67,7 +75,7 @@ case "$draft" in
 		# Draft assets are private, so replacing them cannot break an install.
 		# Refuse to publish a draft carrying an asset this build does not produce;
 		# leave the attachments in place for the maintainer.
-		if ! "$gh" api "$endpoint" --jq '.assets[].name' > "$tmp/draft-assets.txt" 2> "$tmp/assets.err"; then
+		if ! "$gh" api "repos/{owner}/{repo}/releases/$release_id" --jq '.assets[].name' > "$tmp/draft-assets.txt" 2> "$tmp/assets.err"; then
 			if [ -s "$tmp/assets.err" ]; then
 				cat "$tmp/assets.err" >&2
 			fi
@@ -83,7 +91,7 @@ case "$draft" in
 			"$gh" release upload "$tag" "$release/$name" --clobber || fail "failed to upload $name to $tag; the draft is still private"
 		done < "$intended"
 		# Verify the complete inventory before making the release public.
-		if ! "$gh" api "$endpoint" --jq '.assets[].name' > "$tmp/final-assets.txt" 2> "$tmp/assets.err"; then
+		if ! "$gh" api "repos/{owner}/{repo}/releases/$release_id" --jq '.assets[].name' > "$tmp/final-assets.txt" 2> "$tmp/assets.err"; then
 			if [ -s "$tmp/assets.err" ]; then
 				cat "$tmp/assets.err" >&2
 			fi
@@ -100,7 +108,7 @@ case "$draft" in
 		# particular, a missing binary must not be uploaded when an existing
 		# checksums.txt differs: that would leave a public binary the installer
 		# rejects.
-		if ! "$gh" api "$endpoint" --jq '.assets[].name' > "$tmp/existing.txt" 2> "$tmp/assets.err"; then
+		if ! "$gh" api "repos/{owner}/{repo}/releases/$release_id" --jq '.assets[].name' > "$tmp/existing.txt" 2> "$tmp/assets.err"; then
 			if [ -s "$tmp/assets.err" ]; then
 				cat "$tmp/assets.err" >&2
 			fi
