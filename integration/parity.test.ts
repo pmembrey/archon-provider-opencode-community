@@ -14,6 +14,7 @@ import type { MessageChunk, SendQueryOptions } from "@archon/provider-contract";
 import { connectProvider } from "@archon/provider-contract/plugin";
 import { providerAssetName } from "../scripts/release";
 import { type BaselineQuery, PARITY_TURN_TIMEOUT_MS } from "./baseline-fixture";
+import { childTimeout, terminate, waitForExit } from "./bounded-child";
 import { answer, type CompletionRequest, callTool } from "./fixture";
 
 const baseline = process.env.ARCHON_BASELINE_ROOT;
@@ -30,6 +31,8 @@ const schema = {
 const readPrompt = "Read fixture.txt and report the receipt.";
 const resumePrompt = "Recall the receipt from the previous answer.";
 const schemaPrompt = "Submit the receipt as a structured answer.";
+// The child's turn deadline does not cover startup or shutdown.
+const PARITY_CHILD_TIMEOUT_MS = PARITY_TURN_TIMEOUT_MS + 10_000;
 
 async function fixtureEnv(
 	root: string,
@@ -127,13 +130,19 @@ async function runQuery(
 				stderr: "pipe",
 			},
 		);
-		const [code, stderr] = await Promise.all([
-			child.exited,
-			new Response(child.stderr).text(),
-		]);
-		if (code !== 0)
-			throw new Error(`Bundled V1 fixture exited ${code} ${stderr}`);
-		return JSON.parse(await readFile(result, "utf8"));
+		const stderrText = new Response(child.stderr).text().catch(() => "");
+		try {
+			await waitForExit(child, "V1 provider", PARITY_CHILD_TIMEOUT_MS);
+			const stderr = await stderrText;
+			if (child.exitCode !== 0)
+				throw new Error(
+					`Bundled V1 fixture exited ${child.exitCode} ${stderr}`,
+				);
+			return JSON.parse(await readFile(result, "utf8"));
+		} catch (cause) {
+			await terminate(child);
+			throw cause;
+		}
 	}
 	const binary =
 		process.env.OPENCODE_PLUGIN_BIN ??
@@ -146,33 +155,61 @@ async function runQuery(
 		stderr: "inherit",
 	});
 	let wire: Awaited<ReturnType<typeof connectProvider>> | undefined;
+	let failure: unknown;
+	let chunks: MessageChunk[] | undefined;
+	let deadline: ReturnType<typeof setTimeout> | undefined;
 	try {
-		wire = await connectProvider({
-			readable: child.stdout,
-			writable: new WritableStream({
-				write(chunk) {
-					child.stdin.write(chunk);
-					return Promise.resolve(child.stdin.flush()).then(() => {});
-				},
-				close() {
-					child.stdin.end();
-				},
+		chunks = await Promise.race([
+			(async () => {
+				wire = await connectProvider({
+					readable: child.stdout,
+					writable: new WritableStream({
+						write(chunk) {
+							child.stdin.write(chunk);
+							return Promise.resolve(child.stdin.flush()).then(() => {});
+						},
+						close() {
+							child.stdin.end();
+						},
+					}),
+				});
+				return Array.fromAsync(
+					wire.sendQuery(query.prompt, query.cwd, query.resume, {
+						...query.options,
+						abortSignal: AbortSignal.timeout(PARITY_TURN_TIMEOUT_MS),
+					}),
+				);
+			})(),
+			new Promise<never>((_, reject) => {
+				deadline = setTimeout(
+					() => reject(childTimeout("V2 provider", PARITY_CHILD_TIMEOUT_MS)),
+					PARITY_CHILD_TIMEOUT_MS,
+				);
 			}),
-		});
-		return await Array.fromAsync(
-			wire.sendQuery(query.prompt, query.cwd, query.resume, {
-				...query.options,
-				abortSignal: AbortSignal.timeout(PARITY_TURN_TIMEOUT_MS),
-			}),
-		);
+		]);
+		child.stdin.end();
+		await waitForExit(child, "V2 provider", PARITY_CHILD_TIMEOUT_MS);
+		expect(child.exitCode).toBe(0);
+	} catch (cause) {
+		failure = cause;
+		child.stdin.end();
+		await terminate(child);
 	} finally {
-		try {
-			await wire?.close();
-		} finally {
-			child.stdin.end();
-			expect(await child.exited).toBe(0);
-		}
+		if (deadline) clearTimeout(deadline);
 	}
+	// Close the wire after the child is gone; a close error only matters when
+	// the turn itself succeeded.
+	let closeFailure: unknown;
+	try {
+		await wire?.close();
+	} catch (cause) {
+		closeFailure = cause;
+	}
+	if (failure !== undefined) throw failure;
+	if (closeFailure !== undefined) throw closeFailure;
+	if (chunks === undefined)
+		throw new Error("V2 parity turn produced no result");
+	return chunks;
 }
 
 const resultOf = (chunks: MessageChunk[]) => {
