@@ -892,8 +892,11 @@ export class ObservedTurn {
 				thrown = cause;
 			}
 			if (thrown !== undefined) {
+				// The validator never reached a verdict, so the output is not known to
+				// be invalid; an unexpected exception must not trigger the model retry
+				// policy that schema_unmet selects.
 				failure = {
-					class: "schema_unmet",
+					class: "unknown",
 					evidence: `OpenCode submitted a result that could not be validated (${thrown instanceof Error ? thrown.message : String(thrown)})`,
 				};
 			} else if (!valid) {

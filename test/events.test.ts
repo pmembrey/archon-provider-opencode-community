@@ -1353,7 +1353,7 @@ test("a throwing validator produces one terminal result with the original error"
 		type: "result",
 		isError: true,
 		failure: {
-			class: "schema_unmet",
+			class: "unknown",
 			evidence: expect.stringContaining("validator exploded"),
 		},
 	});
