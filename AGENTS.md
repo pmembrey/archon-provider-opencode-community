@@ -70,6 +70,10 @@ Before changing stateful runtime/plugin behavior:
 5. Test the reverse order and neighboring transitions of the reported case.
 6. State residual boundaries explicitly instead of implying completeness.
 
+These checks apply to any external boundary, not only the runtime: an HTTP API,
+a CLI, the filesystem, or a JSON payload. A shell script that reads a release
+state has the same state machine as a turn lifecycle.
+
 ### OpenCode lifecycle facts already learned
 
 - The session `prompt` hook runs when a prompt is **queued**, not when it is
@@ -97,11 +101,49 @@ Before changing stateful runtime/plugin behavior:
 - A result tool must be available only to the session that owns the active
   turn. Unrelated or child sessions must not inherit it.
 
+## External contracts and boundaries
+
+Before changing code that reads an external system, write down its states and
+the evidence for each one:
+
+1. Enumerate the documented states, not the ones your stub implements. Link the
+   API/CLI documentation next to the code or fixture. For example, GitHub's
+   release-by-tag endpoint returns 404 for a draft; a fixture that returns 200
+   for drafts encodes an assumption, not the contract.
+2. Derive fixtures from that documented contract or a recorded real response.
+   State where the fixture's behavior comes from. If you cannot cite it, probe
+   the real system before relying on the fixture.
+3. Validate type fidelity at the boundary. JSON `"false"` and `false` are
+   different values; validate the type and only then convert to text. Apply the
+   same rule to numbers, nulls, and missing fields.
+4. Decide input sets once, validate once, and carry that one representation.
+   Never validate one list and pass a different glob or query downstream:
+   validation and creation must use the same files.
+5. List every producer and consumer of the state you touch, not only the one in
+   the report: subagent, operator shell, background job, timeout promotion,
+   Code Mode, retry, resume.
+6. Record unverified assumptions in the PR and verify the riskiest one before
+   claiming completion. "The stub agrees" is not verification.
+
 ## Release and CI safety
 
 - Preflight all existing release assets, including `checksums.txt`, before
   uploading any missing file. A retry must never publish a binary whose
   checksum file already differs.
+- A release lookup must list releases including drafts, then count matches for
+  the requested tag. Zero matches is the only state that permits
+  `release create`; an empty repository list is not required, because other
+  releases may exist.
+- Exactly one match must resolve to a valid positive numeric release ID before
+  any write. Use that ID for inventory reads and validate the draft flag as a
+  JSON boolean. Creating a release is itself a mutation, so the
+  no-writes-before-resolution rule applies to every other path.
+- Multiple matches, an unusable ID, or a failed lookup must stop before any
+  create, upload, or edit. A failed lookup is not absence, and a draft is not a
+  missing release. If multiple releases match the tag, stop before calling
+  `gh release upload` or `gh release edit`.
+- Validate every local entry once, including broken symlinks, and create the
+  release from that validated list rather than a second glob.
 - Resolve a release tag to one commit SHA, build and publish from that SHA, and
   re-resolve immediately before publishing. Use `--verify-tag`.
 - Treat a published release as immutable. Drafts may be replaced; a published
@@ -119,5 +161,9 @@ Before changing stateful runtime/plugin behavior:
   - What happens on failure, interruption, cancellation, and re-prompt?
   - Does the new test fail on the parent commit?
   - Did I verify the real system, or only a mock?
+  - Which external contract state am I assuming, and where is it documented?
+  - Which validated representation did I re-derive somewhere else?
+  - Which typed or malformed values does the boundary reject?
 - If a reviewer finds a missed case, do not only patch that sequence. Update
   the state-machine matrix and test the adjacent cases before replying.
+- A green suite over your own stub proves the stub, not the system.
