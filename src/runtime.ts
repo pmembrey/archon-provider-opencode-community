@@ -322,6 +322,17 @@ export async function* streamSession(
 				break;
 			}
 			const chunks = observed.accept(event.value);
+			if (!observed.done && observed.withdrawal) {
+				// The queued prompt would otherwise sit in the inbox forever after
+				// another prompt failed, and the caller would never settle.
+				await client.session.inbox
+					.cancel(
+						{ sessionID, inboxID: inbox.id },
+						{ signal: AbortSignal.timeout(2_000) },
+					)
+					.catch(() => undefined);
+				chunks.push(...observed.close(observed.withdrawal));
+			}
 			if (
 				observed.done &&
 				(event.value.type === "session.execution.succeeded" ||

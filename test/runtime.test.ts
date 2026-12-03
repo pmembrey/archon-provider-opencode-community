@@ -16,7 +16,7 @@ const base = {
 
 function endpoint(
 	lookup?: Response,
-	mode: "complete" | "hang" | "disconnect" = "complete",
+	mode: "complete" | "hang" | "disconnect" | "queued-interrupt" = "complete",
 ) {
 	const requests: Request[] = [];
 	const started = Promise.withResolvers<void>();
@@ -69,6 +69,8 @@ function endpoint(
 				{ headers: { "content-type": "text/event-stream" } },
 			);
 		}
+		if (path.includes("/inbox/") && req.method === "DELETE")
+			return new Response(null, { status: 204 });
 		if (path.endsWith("/prompt")) {
 			const inboxID = "this-prompt";
 			const sessionID = session.id;
@@ -82,8 +84,11 @@ function endpoint(
 				},
 			});
 			event("session.execution.started", { sessionID });
-			event("session.inbox.delivered", { sessionID, inboxID });
+			if (mode !== "queued-interrupt")
+				event("session.inbox.delivered", { sessionID, inboxID });
 			started.resolve();
+			if (mode === "queued-interrupt")
+				event("session.execution.interrupted", { sessionID, reason: "user" });
 			if (mode === "complete")
 				event("session.execution.succeeded", { sessionID });
 			if (mode === "disconnect") {
@@ -498,3 +503,22 @@ echo 'not an address'
 		await rm(dir, { recursive: true, force: true });
 	}
 }, 15000);
+
+test("an interruption before delivery withdraws the queued prompt and settles", async () => {
+	const native = endpoint(undefined, "queued-interrupt");
+	const chunks = await Array.fromAsync(streamSession(native.client, base));
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		sessionId: session.id,
+		isError: true,
+		failure: { class: "unknown" },
+	});
+	expect(chunks.at(-1)).toHaveProperty("errors");
+	const result = chunks.at(-1);
+	if (result?.type !== "result") throw new Error("missing result");
+	expect(result.errors?.join(" ")).toContain("interrupted another execution");
+	expect(result.errors?.join(" ")).toContain("withdrawing");
+	expect(
+		native.requests.map((req) => `${req.method} ${new URL(req.url).pathname}`),
+	).toContain(`DELETE /api/session/${session.id}/inbox/this-prompt`);
+});

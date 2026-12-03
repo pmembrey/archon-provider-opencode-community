@@ -1,0 +1,152 @@
+import { expect, test } from "bun:test";
+import type { MessageChunk } from "@archon/provider-contract";
+import type { ModelRef } from "@opencode/client";
+import { withService } from "../src/runtime";
+import { answer, type CompletionRequest, withFixture } from "./fixture";
+
+const model: ModelRef = { providerID: "fixture", id: "org/model" };
+const queryModel = "fixture/org/model";
+
+function lastUser(req: CompletionRequest) {
+	return JSON.stringify(
+		req.messages.filter((message) => message.role === "user").at(-1)?.content ??
+			"",
+	);
+}
+
+/**
+ * Leave the session idle with an older prompt still queued: hold an execution,
+ * queue the older prompt behind it, then interrupt the hold.
+ */
+async function seedQueuedPrompt(
+	fixture: { cwd: string; env: NodeJS.ProcessEnv },
+	holdStarted: Promise<void>,
+) {
+	const abort = new AbortController();
+	let sessionID = "";
+	await withService(fixture.cwd, fixture.env, abort.signal, async (client) => {
+		const session = await client.session.create({
+			title: "Queued prompt",
+			location: { directory: fixture.cwd },
+			model,
+		});
+		sessionID = session.id;
+		await client.session.prompt({
+			sessionID,
+			text: "hold the session",
+			delivery: "queue",
+		});
+		await holdStarted;
+		await client.session.prompt({
+			sessionID,
+			text: "older queued prompt",
+			delivery: "queue",
+		});
+		await client.session.interrupt({ sessionID, resume: false });
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		abort.abort();
+	}).catch(() => undefined);
+	return sessionID;
+}
+
+async function inboxAfter(
+	fixture: { cwd: string; env: NodeJS.ProcessEnv },
+	sessionID: string,
+) {
+	return withService(fixture.cwd, fixture.env, undefined, async (client) =>
+		(await client.session.inbox.list({ sessionID })).map((item) =>
+			JSON.stringify(item.payload),
+		),
+	);
+}
+
+function resultOf(chunks: MessageChunk[]) {
+	expect(chunks.at(-1)).toEqual({ type: "settled" });
+	return chunks.findLast((chunk) => chunk.type === "result");
+}
+
+test("a queued prompt behind a failed older prompt settles and is withdrawn", async () => {
+	const holdStarted = Promise.withResolvers<void>();
+	await withFixture(
+		(req) => {
+			const prompt = lastUser(req);
+			if (prompt.includes("hold the session")) {
+				holdStarted.resolve();
+				return new Promise<Response>(() => {});
+			}
+			if (prompt.includes("older queued prompt"))
+				return Response.json(
+					{ error: { message: "older prompt failed" } },
+					{ status: 400 },
+				);
+			return answer(req, "archon result");
+		},
+		async (fixture) => {
+			const sessionID = await seedQueuedPrompt(fixture, holdStarted.promise);
+			const { client } = await fixture.connect();
+			try {
+				const chunks = await Array.fromAsync(
+					client.sendQuery("archon prompt", fixture.cwd, sessionID, {
+						model: queryModel,
+						abortSignal: AbortSignal.timeout(20_000),
+					}),
+				);
+				const result = resultOf(chunks);
+				expect(result).toMatchObject({
+					type: "result",
+					sessionId: sessionID,
+					isError: true,
+					failure: { class: "unknown" },
+				});
+				expect(result?.errors?.join(" ")).toContain("failed another prompt");
+				expect(result?.errors?.join(" ")).toContain("withdraw");
+			} finally {
+				await client.close();
+			}
+			const inbox = await inboxAfter(fixture, sessionID);
+			expect(inbox.join(" ")).not.toContain("archon prompt");
+		},
+	);
+}, 120_000);
+
+test("a queued prompt behind a successful older prompt still runs", async () => {
+	const holdStarted = Promise.withResolvers<void>();
+	const seen: string[] = [];
+	await withFixture(
+		(req) => {
+			const prompt = lastUser(req);
+			seen.push(prompt);
+			if (prompt.includes("hold the session")) {
+				holdStarted.resolve();
+				return new Promise<Response>(() => {});
+			}
+			if (prompt.includes("older queued prompt"))
+				return answer(req, "older result");
+			return answer(req, "archon result");
+		},
+		async (fixture) => {
+			const sessionID = await seedQueuedPrompt(fixture, holdStarted.promise);
+			const { client } = await fixture.connect();
+			try {
+				const chunks = await Array.fromAsync(
+					client.sendQuery("archon prompt", fixture.cwd, sessionID, {
+						model: queryModel,
+						abortSignal: AbortSignal.timeout(20_000),
+					}),
+				);
+				const result = resultOf(chunks);
+				expect(result).toMatchObject({
+					type: "result",
+					sessionId: sessionID,
+					text: "archon result",
+				});
+				expect(result?.isError).toBeUndefined();
+			} finally {
+				await client.close();
+			}
+			expect(
+				seen.some((prompt) => prompt.includes("older queued prompt")),
+			).toBe(true);
+		},
+	);
+}, 120_000);
