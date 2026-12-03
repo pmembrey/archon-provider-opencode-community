@@ -23,6 +23,7 @@ function endpoint(
 		| "queued-interrupt"
 		| "queued-interrupt-cancel-fails"
 		| "queued-interrupt-cancel-gone"
+		| "queued-interrupt-cancel-still-queued"
 		| "queued-interrupt-message-unknown" = "complete",
 ) {
 	const requests: Request[] = [];
@@ -102,6 +103,22 @@ function endpoint(
 				{ status: 404 },
 			);
 		}
+		if (path.endsWith("/inbox") && req.method === "GET")
+			return Response.json({
+				data:
+					mode === "queued-interrupt-cancel-still-queued"
+						? [
+								{
+									id: "this-prompt",
+									sessionID: session.id,
+									time: { created: 1 },
+									type: "user",
+									payload: { text: "first task" },
+									delivery: "queue",
+								},
+							]
+						: [],
+			});
 		if (path.includes("/inbox/") && req.method === "DELETE") {
 			if (mode.startsWith("queued-interrupt-cancel"))
 				return Response.json(
@@ -608,4 +625,22 @@ test("a failed cancel that removed the prompt still reports the withdrawal", asy
 	if (result?.type !== "result") throw new Error("missing result");
 	expect(result.errors?.join(" ")).toContain("interrupted another execution");
 	expect(result.errors?.join(" ")).not.toContain("could not confirm");
+});
+
+test("a failed cancel that leaves the prompt queued warns it may run later", async () => {
+	const native = endpoint(undefined, "queued-interrupt-cancel-still-queued");
+	const chunks = await Array.fromAsync(streamSession(native.client, base));
+	const result = chunks.at(-1);
+	expect(result).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: { class: "unknown" },
+	});
+	if (result?.type !== "result") throw new Error("missing result");
+	expect(result.errors?.join(" ")).toContain("still queued");
+	expect(result.errors?.join(" ")).toContain("may run on a later request");
+	expect(result.errors?.join(" ")).not.toContain("was withdrawn");
+	expect(
+		native.requests.map((req) => `${req.method} ${new URL(req.url).pathname}`),
+	).toContain(`GET /api/session/${session.id}/inbox`);
 });

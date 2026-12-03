@@ -317,3 +317,118 @@ test("a prompt delivered during cancellation is reported as possibly run", async
 		},
 	);
 }, 120_000);
+
+test("a failed cancel that leaves the prompt queued warns and the prompt still runs later", async () => {
+	const holdStarted = Promise.withResolvers<void>();
+	const archonRan = Promise.withResolvers<void>();
+	const seen: string[] = [];
+	await withFixture(
+		(req) => {
+			const prompt = lastUser(req);
+			seen.push(prompt);
+			if (prompt.includes("hold the session")) {
+				holdStarted.resolve();
+				return new Promise<Response>(() => {});
+			}
+			if (prompt.includes("older queued prompt"))
+				return Response.json(
+					{ error: { message: "older prompt failed" } },
+					{ status: 400 },
+				);
+			if (prompt.includes("archon prompt")) {
+				archonRan.resolve();
+				return answer(req, "archon ran");
+			}
+			return answer(req, "wake result");
+		},
+		async (fixture) => {
+			const abort = new AbortController();
+			await withService(
+				fixture.cwd,
+				fixture.env,
+				abort.signal,
+				async (client) => {
+					const session = await client.session.create({
+						title: "Failed cancel",
+						location: { directory: fixture.cwd },
+						model,
+					});
+					const sessionID = session.id;
+					await client.session.prompt({
+						sessionID,
+						text: "hold the session",
+						delivery: "queue",
+					});
+					await holdStarted.promise;
+					await client.session.prompt({
+						sessionID,
+						text: "older queued prompt",
+						delivery: "queue",
+					});
+					await client.session.interrupt({ sessionID, resume: false });
+					await new Promise((resolve) => setTimeout(resolve, 300));
+
+					// The cancel never reaches OpenCode; the prompt stays queued.
+					const wrapped: OpenCodeClient = {
+						...client,
+						session: {
+							...client.session,
+							inbox: {
+								...client.session.inbox,
+								cancel: async () => {
+									throw new Error("transport failed before the request");
+								},
+							},
+						},
+					};
+
+					const chunks = await Array.fromAsync(
+						streamSession(wrapped, {
+							prompt: "archon prompt",
+							cwd: fixture.cwd,
+							model,
+							resumeSessionId: sessionID,
+							options: { abortSignal: AbortSignal.timeout(20_000) },
+						}),
+					);
+					const result = chunks.at(-1);
+					if (result?.type !== "result")
+						throw new Error("missing terminal result");
+					expect(result).toMatchObject({
+						type: "result",
+						sessionId: sessionID,
+						isError: true,
+						failure: { class: "unknown" },
+					});
+					expect(result.errors?.join(" ")).toContain("still queued");
+					expect(result.errors?.join(" ")).toContain(
+						"may run on a later request",
+					);
+
+					// Waking the session runs the prompt the provider could not withdraw.
+					await client.session.prompt({
+						sessionID,
+						text: "wake prompt",
+						delivery: "queue",
+					});
+					await Promise.race([
+						archonRan.promise,
+						new Promise((_, reject) =>
+							setTimeout(
+								() => reject(new Error("queued prompt never ran")),
+								10_000,
+							),
+						),
+					]);
+					expect(seen.some((prompt) => prompt.includes("archon prompt"))).toBe(
+						true,
+					);
+					abort.abort();
+				},
+			).catch((cause) => {
+				abort.abort();
+				throw cause;
+			});
+		},
+	);
+}, 120_000);

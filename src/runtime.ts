@@ -337,20 +337,20 @@ export async function* streamSession(
 				} catch {
 					// Reconcile below; a failed cancel says nothing about delivery.
 				}
-				const outcome = await promptOutcome(client, sessionID, inbox.id);
-				chunks.push(
-					...observed.close(
-						outcome === "withdrawn"
-							? observed.withdrawal
-							: {
-									class: "unknown",
-									evidence:
-										outcome === "ran"
-											? `OpenCode delivered this turn's prompt (inbox ${inbox.id}) before it could be withdrawn; it may already have run, so its work must not be retried blindly`
-											: `OpenCode could not confirm that this turn's prompt (inbox ${inbox.id}) was withdrawn; it may already have run, so its work must not be retried blindly`,
-								},
-					),
-				);
+				const outcome = await withdrawalOutcome(client, sessionID, inbox.id);
+				const failure: ProviderFailure =
+					outcome === "withdrawn"
+						? observed.withdrawal
+						: {
+								class: "unknown",
+								evidence:
+									outcome === "delivered"
+										? `OpenCode delivered this turn's prompt (inbox ${inbox.id}) before it could be withdrawn; it may already have run, so its work must not be retried blindly`
+										: outcome === "queued"
+											? `OpenCode could not cancel this turn's prompt (inbox ${inbox.id}); it is still queued and may run on a later request, so its work must not be retried blindly`
+											: `OpenCode could not confirm that this turn's prompt (inbox ${inbox.id}) was withdrawn; it may already have run or may run on a later request, so its work must not be retried blindly`,
+							};
+				chunks.push(...observed.close(failure));
 			}
 			if (
 				observed.done &&
@@ -398,11 +398,11 @@ export async function* streamSession(
 	}
 }
 
-async function promptOutcome(
+async function withdrawalOutcome(
 	client: OpenCodeClient,
 	sessionID: string,
 	inboxID: string,
-): Promise<"withdrawn" | "ran" | "unknown"> {
+): Promise<"withdrawn" | "delivered" | "queued" | "unknown"> {
 	try {
 		await client.session.message.get(
 			{ sessionID, messageID: inboxID },
@@ -410,9 +410,20 @@ async function promptOutcome(
 		);
 		// A user message exists for this inbox item, so it was delivered and may
 		// have reached the model before the cancel.
-		return "ran";
+		return "delivered";
 	} catch (cause) {
-		return isMessageNotFoundError(cause) ? "withdrawn" : "unknown";
+		if (!isMessageNotFoundError(cause)) return "unknown";
+	}
+	// A missing message does not prove withdrawal: the cancel itself may have
+	// failed before reaching OpenCode and left the item queued for the next request.
+	try {
+		const inbox = await client.session.inbox.list(
+			{ sessionID },
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		return inbox.some((item) => item.id === inboxID) ? "queued" : "withdrawn";
+	} catch {
+		return "unknown";
 	}
 }
 
