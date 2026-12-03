@@ -67,9 +67,11 @@ function resultOf(chunks: MessageChunk[]) {
 
 test("a queued prompt behind a failed older prompt settles and is withdrawn", async () => {
 	const holdStarted = Promise.withResolvers<void>();
+	const seen: string[] = [];
 	await withFixture(
 		(req) => {
 			const prompt = lastUser(req);
+			seen.push(prompt);
 			if (prompt.includes("hold the session")) {
 				holdStarted.resolve();
 				return new Promise<Response>(() => {});
@@ -79,6 +81,7 @@ test("a queued prompt behind a failed older prompt settles and is withdrawn", as
 					{ error: { message: "older prompt failed" } },
 					{ status: 400 },
 				);
+			if (prompt.includes("next prompt")) return answer(req, "next result");
 			return answer(req, "archon result");
 		},
 		async (fixture) => {
@@ -105,6 +108,29 @@ test("a queued prompt behind a failed older prompt settles and is withdrawn", as
 			}
 			const inbox = await inboxAfter(fixture, sessionID);
 			expect(inbox.join(" ")).not.toContain("archon prompt");
+			// A later request must run the new prompt, never the withdrawn one.
+			const marker = seen.length;
+			const next = await fixture.connect();
+			try {
+				const laterChunks = await Array.fromAsync(
+					next.client.sendQuery("next prompt", fixture.cwd, sessionID, {
+						model: queryModel,
+						abortSignal: AbortSignal.timeout(20_000),
+					}),
+				);
+				expect(resultOf(laterChunks)).toMatchObject({
+					type: "result",
+					sessionId: sessionID,
+					text: "next result",
+				});
+			} finally {
+				await next.client.close();
+			}
+			const later = seen.slice(marker);
+			expect(later.some((prompt) => prompt.includes("next prompt"))).toBe(true);
+			expect(later.some((prompt) => prompt.includes("archon prompt"))).toBe(
+				false,
+			);
 		},
 	);
 }, 120_000);

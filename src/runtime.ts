@@ -324,14 +324,29 @@ export async function* streamSession(
 			const chunks = observed.accept(event.value);
 			if (!observed.done && observed.withdrawal) {
 				// The queued prompt would otherwise sit in the inbox forever after
-				// another prompt failed, and the caller would never settle.
-				await client.session.inbox
-					.cancel(
+				// another prompt failed, and the caller would never settle. A failed
+				// cancel is not proof of withdrawal: a live prompt would run on the
+				// next request, so reconcile the inbox before reporting success.
+				let withdrawn = true;
+				try {
+					await client.session.inbox.cancel(
 						{ sessionID, inboxID: inbox.id },
 						{ signal: AbortSignal.timeout(2_000) },
-					)
-					.catch(() => undefined);
-				chunks.push(...observed.close(observed.withdrawal));
+					);
+				} catch {
+					withdrawn =
+						(await queuedPromptRemains(client, sessionID, inbox.id)) === false;
+				}
+				chunks.push(
+					...observed.close(
+						withdrawn
+							? observed.withdrawal
+							: {
+									class: "unknown",
+									evidence: `OpenCode could not confirm that this turn's queued prompt was withdrawn (inbox ${inbox.id}); it may still run on a later request`,
+								},
+					),
+				);
 			}
 			if (
 				observed.done &&
@@ -376,6 +391,22 @@ export async function* streamSession(
 		if (chunk.type !== "result") return [chunk];
 		result = chunk;
 		return [];
+	}
+}
+
+async function queuedPromptRemains(
+	client: OpenCodeClient,
+	sessionID: string,
+	inboxID: string,
+): Promise<boolean | undefined> {
+	try {
+		const inbox = await client.session.inbox.list(
+			{ sessionID },
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		return inbox.some((item) => item.id === inboxID);
+	} catch {
+		return undefined;
 	}
 }
 
