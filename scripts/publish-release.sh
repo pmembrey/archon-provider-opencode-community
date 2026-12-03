@@ -54,8 +54,7 @@ if [ "$matches_count" -gt 1 ]; then
 	described=$(printf '%s\n' "$matches" | awk -F '\t' '{ printf "%s%s (draft=%s)", separator, $1, $3; separator = ", " }')
 	fail "multiple releases share tag $tag: $described; refusing to guess which one to publish"
 fi
-release_id=$(printf '%s\n' "$matches" | awk -F '\t' 'NF { print $1; exit }')
-if [ -z "$release_id" ]; then
+if [ "$matches_count" -eq 0 ]; then
 	# --verify-tag refuses to create the tag from a branch. Use the validated
 	# file list rather than the glob so every uploaded path was checked.
 	set -- "$tag"
@@ -65,6 +64,14 @@ if [ -z "$release_id" ]; then
 	"$gh" release create "$@" --verify-tag --generate-notes --title "$tag"
 	exit 0
 fi
+# Exactly one release. A match whose ID is missing, null, or not a positive
+# number is not evidence of absence and must not fall through to create.
+release_id=$(printf '%s\n' "$matches" | awk -F '\t' 'NF { print $1; exit }')
+case "$release_id" in
+	'' | 0 | *[!0-9]*)
+		fail "release for tag $tag has no usable ID ('$release_id'); refusing to publish"
+		;;
+esac
 
 # 2. The draft flag decides which publication path runs. jq validates the JSON
 # type before the value is converted to shell text: the string "false" must not

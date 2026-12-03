@@ -28,6 +28,7 @@ interface Scenario {
 	assetsFailAt?: number;
 	draftType?: "boolean" | "string";
 	duplicates?: { id: number; tag: string; draft: boolean }[];
+	releaseId?: string;
 }
 
 function uploads(log: string) {
@@ -69,6 +70,8 @@ async function run(scenario: Scenario) {
 				`${scenario.assetsFailAt}\n`,
 			);
 		await writeFile(join(state, "tag"), "v1.0.0\n");
+		if (scenario.releaseId !== undefined)
+			await writeFile(join(state, "release.id"), `${scenario.releaseId}\n`);
 		if (scenario.draftType)
 			await writeFile(join(state, "draft-type"), `${scenario.draftType}\n`);
 		if (scenario.duplicates?.length)
@@ -378,3 +381,23 @@ test("refuses to publish when two releases share the tag", async () => {
 	expect(mutations(result.log)).toEqual([]);
 	expect(result.contents.binary).toBe("published");
 });
+
+for (const [label, releaseId] of [
+	["null", "null"],
+	["missing", ""],
+] as const) {
+	test(`refuses to create when the only matching release has a ${label} ID`, async () => {
+		const result = await run({
+			releaseExists: true,
+			draft: true,
+			releaseId,
+			remote: { binary: "linux" },
+			local: { binary: "linux" },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("no usable ID");
+		expect(mutations(result.log)).toEqual([]);
+		expect(result.log).not.toContain("create v1.0.0");
+		expect(result.draft).toBe("true");
+	});
+}
