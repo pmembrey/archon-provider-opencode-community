@@ -92,3 +92,16 @@ process.exit(4);
 		/failed pipe holder exited 4 but its stderr pipe did not close within 300 ms: fixture diagnostic/,
 	);
 });
+
+test("a live child after stderr EOF is reported as the exit timeout", async () => {
+	const proc = Bun.spawn(
+		["sh", "-c", "echo diagnostic >&2; exec 2>&-; sleep 5"],
+		{ stdout: "ignore", stderr: "pipe" },
+	);
+	await expect(
+		waitForExitAndDrain(proc, proc.stderr, "live fixture", 400),
+	).rejects.toThrow(
+		/live fixture did not exit within 400 ms after its stderr closed/,
+	);
+	expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
+});

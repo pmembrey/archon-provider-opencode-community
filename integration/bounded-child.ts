@@ -89,6 +89,7 @@ export async function waitForExitAndDrain(
 	const reader = stderr.getReader();
 	const decoder = new TextDecoder();
 	let text = "";
+	let stderrDone = false;
 	const drained = (async () => {
 		try {
 			for (;;) {
@@ -98,6 +99,8 @@ export async function waitForExitAndDrain(
 			}
 		} catch {
 			// The pipe was closed by termination.
+		} finally {
+			stderrDone = true;
 		}
 		return text;
 	})();
@@ -117,14 +120,24 @@ export async function waitForExitAndDrain(
 			timeout,
 		]);
 		if (outcome === "timeout") {
+			// Capture what actually stalled before terminating the child: a clean
+			// SIGTERM exit must not be reported as the original timeout.
+			const exitBefore = child.exitCode;
+			const stderrFinished = stderrDone;
 			await terminate(child);
 			await reader.cancel().catch(() => undefined);
-			// The child may have exited while a descendant kept the pipe open.
-			// Preserve its status and any diagnostic alongside the pipe timeout.
 			const stderrText = (await drained.catch(() => text)).trim();
-			if (child.exitCode !== null)
+			if (exitBefore !== null && !stderrFinished)
 				throw new Error(
-					`${label} exited ${child.exitCode} but its stderr pipe did not close within ${timeoutMs} ms${stderrText ? `: ${stderrText}` : ""}`,
+					`${label} exited ${exitBefore} but its stderr pipe did not close within ${timeoutMs} ms${stderrText ? `: ${stderrText}` : ""}`,
+				);
+			if (exitBefore === null && stderrFinished)
+				throw new Error(
+					`${label} did not exit within ${timeoutMs} ms after its stderr closed`,
+				);
+			if (exitBefore === null)
+				throw new Error(
+					`${label} did not exit and its stderr pipe stayed open within ${timeoutMs} ms`,
 				);
 			throw childTimeout(label, timeoutMs);
 		}
