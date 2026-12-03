@@ -690,3 +690,107 @@ test("a compressed primary request is rewritten in its original encoding", async
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test("a bridge without a schema preserves same-named native tools", async () => {
+	const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const { tmpdir } = await import("node:os");
+	const { default: plugin } = await import("../src/opencode-plugin");
+	const dir = await mkdtemp(join(tmpdir(), "oc-noschema-"));
+	try {
+		const file = join(dir, "settings.json");
+		await writeFile(
+			file,
+			JSON.stringify({
+				token: "once",
+				tool: name,
+				system: "Scope instructions",
+			}),
+		);
+		type PromptEvent = {
+			sessionID: string;
+			messageID: string;
+			metadata: Record<string, string>;
+		};
+		type ContextEvent = {
+			sessionID: string;
+			messages: { id: string }[];
+			tools: Record<string, unknown>;
+			system: { type: string; text: string }[];
+		};
+		const handlers: {
+			prompt?: (event: PromptEvent) => void;
+			context?: (event: ContextEvent) => void;
+		} = {};
+		let registered = 0;
+		const context = {
+			options: { settings: file },
+			event: {
+				subscribe: () => ({
+					[Symbol.asyncIterator]: () => ({
+						next: () => new Promise<never>(() => {}),
+						return: async () => ({ done: true, value: undefined }),
+					}),
+				}),
+			},
+			session: {
+				hook: (kind: string, handler: unknown) => {
+					if (kind === "prompt")
+						handlers.prompt = handler as (event: PromptEvent) => void;
+					if (kind === "context")
+						handlers.context = handler as (event: ContextEvent) => void;
+				},
+			},
+			tool: {
+				transform: (register: (editor: { add: () => void }) => void) =>
+					register({
+						add: () => {
+							registered++;
+						},
+					}),
+			},
+		};
+		await plugin.setup(
+			context as unknown as Parameters<typeof plugin.setup>[0],
+		);
+		expect(registered).toBe(0);
+
+		const enter = (sessionID: string, messageIDs: string[] = []) => {
+			const event: ContextEvent = {
+				sessionID,
+				messages: messageIDs.map((id) => ({ id })),
+				tools: { [name]: {}, read: {} },
+				system: [],
+			};
+			handlers.context!(event);
+			return event;
+		};
+
+		// An ordinary session keeps the same-named native tool.
+		expect(enter("ordinary").tools).toEqual({ [name]: {}, read: {} });
+
+		// A tagged Archon turn still receives its configured system instructions.
+		handlers.prompt!({
+			sessionID: "archon",
+			messageID: "m1",
+			metadata: { archonTurn: "once" },
+		});
+		const tagged = enter("archon", ["m1"]);
+		expect(tagged.tools).toEqual({ [name]: {}, read: {} });
+		expect(tagged.system.map((part) => part.text)).toEqual([
+			"Scope instructions",
+		]);
+
+		// An untagged delivery deletes the turn, not the supplied tools.
+		handlers.prompt!({
+			sessionID: "other",
+			messageID: "m2",
+			metadata: {},
+		});
+		const untagged = enter("other", ["m2"]);
+		expect(untagged.tools).toEqual({ [name]: {}, read: {} });
+		expect(untagged.system).toEqual([]);
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+});
