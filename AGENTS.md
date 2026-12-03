@@ -140,9 +140,8 @@ the evidence for each one:
   no-writes-before-resolution rule applies to every other path.
 - Multiple matches, an unusable ID, or a failed lookup must stop before any
   create, upload, or edit. A failed lookup is not absence, and a draft is not a
-  missing release. A tag can carry both a draft and a published release, so do
-  not let `gh release upload`/`edit` resolve the tag again after choosing a
-  release.
+  missing release. If multiple releases match the tag, stop before calling
+  `gh release upload` or `gh release edit`.
 - Validate every local entry once, including broken symlinks, and create the
   release from that validated list rather than a second glob.
 - Resolve a release tag to one commit SHA, build and publish from that SHA, and
