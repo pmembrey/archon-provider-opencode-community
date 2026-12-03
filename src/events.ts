@@ -882,18 +882,29 @@ export class ObservedTurn {
 				}
 			}
 		}
-		if (
-			!failure &&
-			this.validate &&
-			(this.structured === undefined || !this.validate(this.structured))
-		) {
-			failure = {
-				class: "schema_unmet",
-				evidence:
-					this.structured === undefined
-						? "OpenCode completed without submitting a structured result"
-						: "OpenCode submitted a result that did not match the requested schema",
-			};
+		if (!failure && this.validate) {
+			let valid = false;
+			let thrown: unknown;
+			try {
+				valid = this.structured !== undefined && this.validate(this.structured);
+			} catch (cause) {
+				// A validator that throws must not leave the turn without a result.
+				thrown = cause;
+			}
+			if (thrown !== undefined) {
+				failure = {
+					class: "schema_unmet",
+					evidence: `OpenCode submitted a result that could not be validated (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+				};
+			} else if (!valid) {
+				failure = {
+					class: "schema_unmet",
+					evidence:
+						this.structured === undefined
+							? "OpenCode completed without submitting a structured result"
+							: "OpenCode submitted a result that did not match the requested schema",
+				};
+			}
 		}
 		const result: ResultChunk = {
 			type: "result",

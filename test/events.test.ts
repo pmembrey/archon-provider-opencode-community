@@ -1337,3 +1337,26 @@ test("bound keywords this package does not support fail before inference", () =>
 			}),
 		).toThrow(new RegExp(`unknown keyword: "${keyword}"`, "u"));
 });
+
+test("a throwing validator produces one terminal result with the original error", () => {
+	const turn = new ObservedTurn(sessionID, "submitted", (() => {
+		throw new Error("validator exploded");
+	}) as unknown as ValidateFunction);
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(inputStart("out", STRUCTURED_TOOL));
+	turn.accept(called("out", { answer: 1 }));
+	turn.accept(success("out", "recorded"));
+	const chunks = turn.accept(end());
+	expect(chunks.filter((chunk) => chunk.type === "result")).toHaveLength(1);
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: {
+			class: "schema_unmet",
+			evidence: expect.stringContaining("validator exploded"),
+		},
+	});
+	// The single result is final; a later close adds nothing.
+	expect(turn.accept(end())).toEqual([]);
+});
