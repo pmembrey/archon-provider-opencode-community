@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { MessageChunk } from "@archon/provider-contract";
-import type { ModelRef } from "@opencode/client";
-import { withService } from "../src/runtime";
+import type { ModelRef, OpenCodeClient } from "@opencode/client";
+import { streamSession, withService } from "../src/runtime";
 import { answer, type CompletionRequest, withFixture } from "./fixture";
 
 const model: ModelRef = { providerID: "fixture", id: "org/model" };
@@ -173,6 +173,147 @@ test("a queued prompt behind a successful older prompt still runs", async () => 
 			expect(
 				seen.some((prompt) => prompt.includes("older queued prompt")),
 			).toBe(true);
+		},
+	);
+}, 120_000);
+
+test("a prompt delivered during cancellation is reported as possibly run", async () => {
+	const holdStarted = Promise.withResolvers<void>();
+	const seen: string[] = [];
+	await withFixture(
+		(req) => {
+			const prompt = lastUser(req);
+			seen.push(prompt);
+			if (prompt.includes("hold the session")) {
+				holdStarted.resolve();
+				return new Promise<Response>(() => {});
+			}
+			if (prompt.includes("older queued prompt"))
+				return Response.json(
+					{ error: { message: "older prompt failed" } },
+					{ status: 400 },
+				);
+			return answer(req, "archon ran");
+		},
+		async (fixture) => {
+			const abort = new AbortController();
+			await withService(
+				fixture.cwd,
+				fixture.env,
+				abort.signal,
+				async (client) => {
+					const session = await client.session.create({
+						title: "Delivery race",
+						location: { directory: fixture.cwd },
+						model,
+					});
+					const sessionID = session.id;
+					await client.session.prompt({
+						sessionID,
+						text: "hold the session",
+						delivery: "queue",
+					});
+					await holdStarted.promise;
+					await client.session.prompt({
+						sessionID,
+						text: "older queued prompt",
+						delivery: "queue",
+					});
+					await client.session.interrupt({ sessionID, resume: false });
+					await new Promise((resolve) => setTimeout(resolve, 300));
+
+					// Hold the cancel request open so the second client can wake the
+					// session and have the queued prompt delivered first.
+					const wrapped: OpenCodeClient = {
+						...client,
+						session: {
+							...client.session,
+							inbox: {
+								...client.session.inbox,
+								cancel: async (input, options) => {
+									await new Promise((resolve) => setTimeout(resolve, 400));
+									return client.session.inbox.cancel(input, options);
+								},
+							},
+						},
+					};
+
+					const events = client.event
+						.subscribe({ signal: abort.signal })
+						[Symbol.asyncIterator]();
+					const connected = await events.next();
+					if (connected.done) throw new Error("no connection");
+					let archonInbox: string | undefined;
+					let woke = false;
+					const pump = (async () => {
+						for (;;) {
+							const event = await events.next();
+							if (event.done) return;
+							const data = event.value.data as {
+								sessionID?: string;
+								inboxID?: string;
+								item?: { type?: string; payload?: { text?: string } };
+							};
+							if (data.sessionID !== sessionID) continue;
+							if (
+								event.value.type === "session.inbox.enqueued" &&
+								data.item?.type === "user" &&
+								data.item.payload?.text === "archon prompt"
+							)
+								archonInbox = data.inboxID;
+							if (
+								!woke &&
+								event.value.type === "session.execution.failed" &&
+								archonInbox
+							) {
+								woke = true;
+								await new Promise((resolve) => setTimeout(resolve, 100));
+								await client.session.inbox
+									.update({
+										sessionID,
+										inboxID: archonInbox,
+										delivery: "steer",
+									})
+									.catch(() => undefined);
+							}
+						}
+					})().catch(() => undefined);
+
+					try {
+						const chunks = await Array.fromAsync(
+							streamSession(wrapped, {
+								prompt: "archon prompt",
+								cwd: fixture.cwd,
+								model,
+								resumeSessionId: sessionID,
+								options: { abortSignal: AbortSignal.timeout(20_000) },
+							}),
+						);
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("missing terminal result");
+						expect(result).toMatchObject({
+							type: "result",
+							sessionId: sessionID,
+							isError: true,
+							failure: { class: "unknown" },
+						});
+						expect(result?.errors?.join(" ")).toContain(
+							"delivered this turn's prompt",
+						);
+						expect(result?.errors?.join(" ")).toContain("may already have run");
+						expect(
+							seen.some((prompt) => prompt.includes("archon prompt")),
+						).toBe(true);
+					} finally {
+						abort.abort();
+						await Promise.race([
+							pump,
+							new Promise((resolve) => setTimeout(resolve, 2_000)),
+						]);
+					}
+				},
+			);
 		},
 	);
 }, 120_000);

@@ -9,6 +9,7 @@ import type {
 	ResultChunk,
 } from "@archon/provider-contract";
 import {
+	isMessageNotFoundError,
 	isSessionNotFoundError,
 	OpenCode,
 	type OpenCodeClient,
@@ -324,26 +325,29 @@ export async function* streamSession(
 			const chunks = observed.accept(event.value);
 			if (!observed.done && observed.withdrawal) {
 				// The queued prompt would otherwise sit in the inbox forever after
-				// another prompt failed, and the caller would never settle. A failed
-				// cancel is not proof of withdrawal: a live prompt would run on the
-				// next request, so reconcile the inbox before reporting success.
-				let withdrawn = true;
+				// another prompt failed, and the caller would never settle. Cancelling
+				// is not proof of withdrawal: another client can wake the session and
+				// deliver the prompt between the failure and this cancel. Ask the
+				// message store whether that exact inbox item became a message.
 				try {
 					await client.session.inbox.cancel(
 						{ sessionID, inboxID: inbox.id },
 						{ signal: AbortSignal.timeout(2_000) },
 					);
 				} catch {
-					withdrawn =
-						(await queuedPromptRemains(client, sessionID, inbox.id)) === false;
+					// Reconcile below; a failed cancel says nothing about delivery.
 				}
+				const outcome = await promptOutcome(client, sessionID, inbox.id);
 				chunks.push(
 					...observed.close(
-						withdrawn
+						outcome === "withdrawn"
 							? observed.withdrawal
 							: {
 									class: "unknown",
-									evidence: `OpenCode could not confirm that this turn's queued prompt was withdrawn (inbox ${inbox.id}); it may still run on a later request`,
+									evidence:
+										outcome === "ran"
+											? `OpenCode delivered this turn's prompt (inbox ${inbox.id}) before it could be withdrawn; it may already have run, so its work must not be retried blindly`
+											: `OpenCode could not confirm that this turn's prompt (inbox ${inbox.id}) was withdrawn; it may already have run, so its work must not be retried blindly`,
 								},
 					),
 				);
@@ -394,19 +398,21 @@ export async function* streamSession(
 	}
 }
 
-async function queuedPromptRemains(
+async function promptOutcome(
 	client: OpenCodeClient,
 	sessionID: string,
 	inboxID: string,
-): Promise<boolean | undefined> {
+): Promise<"withdrawn" | "ran" | "unknown"> {
 	try {
-		const inbox = await client.session.inbox.list(
-			{ sessionID },
+		await client.session.message.get(
+			{ sessionID, messageID: inboxID },
 			{ signal: AbortSignal.timeout(2_000) },
 		);
-		return inbox.some((item) => item.id === inboxID);
-	} catch {
-		return undefined;
+		// A user message exists for this inbox item, so it was delivered and may
+		// have reached the model before the cancel.
+		return "ran";
+	} catch (cause) {
+		return isMessageNotFoundError(cause) ? "withdrawn" : "unknown";
 	}
 }
 
