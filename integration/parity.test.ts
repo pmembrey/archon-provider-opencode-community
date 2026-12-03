@@ -14,7 +14,12 @@ import type { MessageChunk, SendQueryOptions } from "@archon/provider-contract";
 import { connectProvider } from "@archon/provider-contract/plugin";
 import { providerAssetName } from "../scripts/release";
 import { type BaselineQuery, PARITY_TURN_TIMEOUT_MS } from "./baseline-fixture";
-import { childTimeout, terminate, waitForExit } from "./bounded-child";
+import {
+	childTimeout,
+	terminate,
+	waitForExit,
+	waitForExitAndDrain,
+} from "./bounded-child";
 import { answer, type CompletionRequest, callTool } from "./fixture";
 
 const baseline = process.env.ARCHON_BASELINE_ROOT;
@@ -130,10 +135,13 @@ async function runQuery(
 				stderr: "pipe",
 			},
 		);
-		const stderrText = new Response(child.stderr).text().catch(() => "");
 		try {
-			await waitForExit(child, "V1 provider", PARITY_CHILD_TIMEOUT_MS);
-			const stderr = await stderrText;
+			const stderr = await waitForExitAndDrain(
+				child,
+				child.stderr,
+				"V1 provider",
+				PARITY_CHILD_TIMEOUT_MS,
+			);
 			if (child.exitCode !== 0)
 				throw new Error(
 					`Bundled V1 fixture exited ${child.exitCode} ${stderr}`,

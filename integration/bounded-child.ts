@@ -74,3 +74,55 @@ export async function waitForExit(
 		if (timer) clearTimeout(timer);
 	}
 }
+
+/**
+ * Wait for the child to exit and for its stderr pipe to reach EOF under one
+ * deadline. A descendant can inherit the pipe and hold it open after the child
+ * exits, so draining needs the same bound as the exit.
+ */
+export async function waitForExitAndDrain(
+	child: Bun.Subprocess,
+	stderr: ReadableStream<Uint8Array>,
+	label: string,
+	timeoutMs: number,
+): Promise<string> {
+	const reader = stderr.getReader();
+	const decoder = new TextDecoder();
+	let text = "";
+	const drained = (async () => {
+		try {
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				text += decoder.decode(value, { stream: true });
+			}
+		} catch {
+			// The pipe was closed by termination.
+		}
+		return text;
+	})();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	try {
+		const outcome = await Promise.race([
+			Promise.all([
+				child.exited.then(
+					() => true,
+					() => true,
+				),
+				drained,
+			]),
+			timeout,
+		]);
+		if (outcome === "timeout") {
+			await terminate(child);
+			await reader.cancel().catch(() => undefined);
+			throw childTimeout(label, timeoutMs);
+		}
+		return outcome[1];
+	} finally {
+		if (timer) clearTimeout(timer);
+	}
+}

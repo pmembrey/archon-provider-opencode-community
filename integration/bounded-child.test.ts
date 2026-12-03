@@ -1,5 +1,10 @@
 import { expect, test } from "bun:test";
-import { childTimeout, terminate, waitForExit } from "./bounded-child";
+import {
+	childTimeout,
+	terminate,
+	waitForExit,
+	waitForExitAndDrain,
+} from "./bounded-child";
 
 function child(source: string) {
 	return Bun.spawn([process.execPath, "-e", source], {
@@ -42,4 +47,32 @@ test("the timeout message names the fixture", () => {
 	expect(childTimeout("V1 provider", 45_000).message).toBe(
 		"V1 provider did not finish within 45000 ms",
 	);
+});
+
+test("stderr is drained under the exit deadline", async () => {
+	const proc = child("console.error('fixture diagnostic'); process.exit(4)");
+	const stderr = await waitForExitAndDrain(
+		proc,
+		proc.stderr,
+		"drain fixture",
+		10_000,
+	);
+	expect(proc.exitCode).toBe(4);
+	expect(stderr).toContain("fixture diagnostic");
+});
+
+test("a descendant holding stderr cannot outlive the deadline", async () => {
+	const proc = child(`
+const { spawn } = require("node:child_process");
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+  stdio: ["ignore", "ignore", "inherit"],
+});
+process.exit(0);
+`);
+	const started = performance.now();
+	await expect(
+		waitForExitAndDrain(proc, proc.stderr, "pipe holder", 300),
+	).rejects.toThrow("pipe holder did not finish within 300 ms");
+	expect(performance.now() - started).toBeLessThan(1_200);
+	expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
 });
