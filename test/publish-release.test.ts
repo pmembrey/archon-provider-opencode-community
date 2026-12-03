@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	mkdir,
+	mkdtemp,
+	rm,
+	symlink,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,10 +19,26 @@ interface Scenario {
 	draft: boolean;
 	remote: Record<string, string>;
 	local: Record<string, string>;
+	lookupFails?: boolean;
+	draftQueryFails?: boolean;
+	draftValue?: string;
+	localDirs?: string[];
+	localLinks?: Record<string, string>;
+	uploadFails?: boolean;
+	assetsFailAt?: number;
+	draftType?: "boolean" | "string";
+	duplicates?: { id: number; tag: string; draft: boolean }[];
+	releaseId?: string;
 }
 
 function uploads(log: string) {
 	return log.split("\n").filter((line) => line.startsWith("upload "));
+}
+
+function mutations(log: string) {
+	return log
+		.split("\n")
+		.filter((line) => /^release (create|upload|edit)\b/.test(line));
 }
 
 async function run(scenario: Scenario) {
@@ -35,8 +58,29 @@ async function run(scenario: Scenario) {
 		if (scenario.releaseExists) await writeFile(join(state, "release"), "");
 		await writeFile(
 			join(state, "draft"),
-			scenario.draft ? "true\n" : "false\n",
+			`${scenario.draftValue ?? (scenario.draft ? "true" : "false")}\n`,
 		);
+		if (scenario.lookupFails) await writeFile(join(state, "lookup.fail"), "");
+		if (scenario.draftQueryFails)
+			await writeFile(join(state, "draft.fail"), "");
+		if (scenario.uploadFails) await writeFile(join(state, "upload.fail"), "");
+		if (scenario.assetsFailAt !== undefined)
+			await writeFile(
+				join(state, "assets.fail-at"),
+				`${scenario.assetsFailAt}\n`,
+			);
+		await writeFile(join(state, "tag"), "v1.0.0\n");
+		if (scenario.releaseId !== undefined)
+			await writeFile(join(state, "release.id"), `${scenario.releaseId}\n`);
+		if (scenario.draftType)
+			await writeFile(join(state, "draft-type"), `${scenario.draftType}\n`);
+		if (scenario.duplicates?.length)
+			await writeFile(
+				join(state, "duplicates"),
+				`${scenario.duplicates
+					.map((dup) => `${dup.id}\t${dup.tag}\t${dup.draft}`)
+					.join("\n")}\n`,
+			);
 		const names = Object.keys(scenario.remote);
 		await writeFile(
 			join(state, "assets.list"),
@@ -46,6 +90,10 @@ async function run(scenario: Scenario) {
 			await writeFile(join(state, "assets", name), content);
 		for (const [name, content] of Object.entries(scenario.local))
 			await writeFile(join(release, name), content);
+		for (const name of scenario.localDirs ?? [])
+			await mkdir(join(release, name), { recursive: true });
+		for (const [name, target] of Object.entries(scenario.localLinks ?? {}))
+			await symlink(target, join(release, name));
 
 		const proc = Bun.spawn(
 			["sh", "scripts/publish-release.sh", "v1.0.0", release],
@@ -72,7 +120,17 @@ async function run(scenario: Scenario) {
 		const assets = await Bun.file(join(state, "assets.list"))
 			.text()
 			.catch(() => "");
-		return { stdout, stderr, exitCode, log, assets };
+		const draft = (
+			await Bun.file(join(state, "draft"))
+				.text()
+				.catch(() => "")
+		).trim();
+		const contents: Record<string, string> = {};
+		for (const name of assets.split("\n").filter(Boolean))
+			contents[name] = await Bun.file(join(state, "assets", name))
+				.text()
+				.catch(() => "");
+		return { stdout, stderr, exitCode, log, assets, draft, contents };
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -99,6 +157,7 @@ test("publishes a completed draft", async () => {
 		local: { binary: "linux", "checksums.txt": "hash linux" },
 	});
 	expect(result.exitCode).toBe(0);
+	expect(result.log).not.toContain("create v1.0.0");
 	expect(result.log).toContain("release upload v1.0.0");
 	expect(result.log).toContain("release edit v1.0.0 --draft=false");
 	expect(uploads(result.log)).toEqual([
@@ -157,3 +216,188 @@ test("refuses to replace a differing published binary", async () => {
 	expect(result.stderr).toContain("refusing to publish partial changes");
 	expect(uploads(result.log)).toEqual([]);
 });
+
+test("fails instead of creating when the release lookup fails", async () => {
+	const result = await run({
+		releaseExists: false,
+		draft: false,
+		remote: {},
+		local: { binary: "linux" },
+		lookupFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot list releases");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.log).not.toContain("create v1.0.0");
+});
+
+test("fails instead of publishing when the draft state cannot be read", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: { binary: "linux" },
+		local: { binary: "linux" },
+		draftQueryFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot determine whether v1.0.0 is a draft");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("true");
+});
+
+test("fails when the draft flag is a JSON string", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		draftValue: "false",
+		draftType: "string",
+		remote: { binary: "linux" },
+		local: { binary: "linux" },
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot determine whether v1.0.0 is a draft");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("false");
+});
+
+test("publishes an existing draft without creating a release", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: { binary: "linux" },
+		local: { binary: "linux" },
+	});
+	expect(result.exitCode).toBe(0);
+	expect(result.log).not.toContain("create v1.0.0");
+	expect(result.log).toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("false");
+});
+
+test("rejects a broken symlink before any release operation", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		localLinks: { dangling: "/nonexistent/target" },
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("unexpected entry");
+	expect(result.stderr).toContain("dangling");
+	expect(result.log).toBe("");
+});
+
+test("refuses to publish a draft with an asset this build does not produce", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {
+			binary: "linux",
+			"checksums.txt": "stale",
+			"obsolete-platform": "old",
+		},
+		local: { binary: "linux", "checksums.txt": "hash linux" },
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("obsolete-platform");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.draft).toBe("true");
+});
+
+test("completes a partial draft and verifies the inventory", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: { "checksums.txt": "stale" },
+		local: { binary: "linux", "checksums.txt": "hash linux" },
+	});
+	expect(result.exitCode).toBe(0);
+	expect(uploads(result.log)).toEqual([
+		"upload binary",
+		"upload checksums.txt",
+	]);
+	expect(result.assets.trim().split("\n").sort()).toEqual([
+		"binary",
+		"checksums.txt",
+	]);
+	expect(result.log).toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("false");
+});
+
+test("leaves the draft private when an upload fails", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		uploadFails: true,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("failed to upload binary");
+	expect(result.log).not.toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("true");
+});
+
+test("leaves the draft private when the final inventory cannot be read", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		assetsFailAt: 2,
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("cannot verify the assets on draft v1.0.0");
+	expect(result.log).not.toContain("release edit v1.0.0 --draft=false");
+	expect(result.draft).toBe("true");
+});
+
+test("rejects a release directory that contains a non-file entry", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: true,
+		remote: {},
+		local: { binary: "linux" },
+		localDirs: ["nested"],
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("unexpected entry");
+	expect(result.stderr).toContain("nested");
+	expect(mutations(result.log)).toEqual([]);
+});
+
+test("refuses to publish when two releases share the tag", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: false,
+		remote: { binary: "published", "checksums.txt": "old" },
+		local: { binary: "new", "checksums.txt": "new" },
+		duplicates: [{ id: 43, tag: "v1.0.0", draft: true }],
+	});
+	expect(result.exitCode).toBe(1);
+	expect(result.stderr).toContain("multiple releases share tag v1.0.0");
+	expect(result.stderr).toContain("42");
+	expect(result.stderr).toContain("43");
+	expect(mutations(result.log)).toEqual([]);
+	expect(result.contents.binary).toBe("published");
+});
+
+for (const [label, releaseId] of [
+	["null", "null"],
+	["missing", ""],
+] as const) {
+	test(`refuses to create when the only matching release has a ${label} ID`, async () => {
+		const result = await run({
+			releaseExists: true,
+			draft: true,
+			releaseId,
+			remote: { binary: "linux" },
+			local: { binary: "linux" },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("no usable ID");
+		expect(mutations(result.log)).toEqual([]);
+		expect(result.log).not.toContain("create v1.0.0");
+		expect(result.draft).toBe("true");
+	});
+}

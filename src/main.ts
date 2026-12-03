@@ -15,10 +15,16 @@ const listModels: NonNullable<IAgentProvider["listModels"]> = async ({
 	const cwd = process.cwd();
 	const scope = await prepareConfig({});
 	try {
-		return await withService(cwd, scope.env, signal, async (client) => {
-			await scope.verifyScope(client, cwd, signal);
-			return listChatModels(client, cwd, signal);
-		});
+		return await withService(
+			cwd,
+			scope.env,
+			signal,
+			async (client) => {
+				await scope.verifyScope(client, cwd, signal);
+				return listChatModels(client, cwd, signal);
+			},
+			{ retryStartup: true },
+		);
 	} finally {
 		await scope.cleanup();
 	}

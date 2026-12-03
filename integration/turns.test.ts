@@ -146,6 +146,83 @@ test.skipIf(process.platform === "win32")(
 	deadline,
 );
 
+test.skipIf(process.platform === "win32")(
+	"model discovery retries a cold startup and makes no inference calls",
+	async () => {
+		let inference = 0;
+		await withFixture(
+			(req) => {
+				inference++;
+				return answer(req, "unexpected");
+			},
+			async (fixture) => {
+				const cli = Bun.which("opencode", { PATH: fixture.env.PATH });
+				if (!cli) throw new Error("Fixture OpenCode executable missing");
+				const bin = join(fixture.cwd, "bin");
+				const starts = join(fixture.cwd, "starts");
+				await mkdir(bin);
+				const wrapper = join(bin, "opencode");
+				await writeFile(
+					wrapper,
+					'#!/bin/sh\nprintf \'start\\n\' >> "$ARCHON_STARTS"\nif mkdir "$ARCHON_COLD_START" 2>/dev/null; then exit 1; fi\nexec "$ARCHON_TEST_CLI" "$@"\n',
+					{ mode: 0o755 },
+				);
+				Object.assign(fixture.env, {
+					PATH: bin + delimiter + fixture.env.PATH,
+					ARCHON_TEST_CLI: cli,
+					ARCHON_COLD_START: join(fixture.cwd, "cold-start"),
+					ARCHON_STARTS: starts,
+				});
+				const { client } = await fixture.connect();
+				const models = await client.listModels({
+					signal: AbortSignal.timeout(15_000),
+				});
+				expect(models.models.map((model) => model.id).sort()).toEqual([
+					"fixture/alternate",
+					"fixture/org/model",
+				]);
+				expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(
+					2,
+				);
+				expect(inference).toBe(0);
+			},
+		);
+	},
+	deadline,
+);
+
+test.skipIf(process.platform === "win32")(
+	"model discovery fails after exactly two failed startups",
+	async () => {
+		await withFixture(
+			(req) => answer(req, "unexpected"),
+			async (fixture) => {
+				const bin = join(fixture.cwd, "bin");
+				const starts = join(fixture.cwd, "starts");
+				await mkdir(bin);
+				const wrapper = join(bin, "opencode");
+				await writeFile(
+					wrapper,
+					"#!/bin/sh\nprintf 'start\\n' >> \"$ARCHON_STARTS\"\nexit 1\n",
+					{ mode: 0o755 },
+				);
+				Object.assign(fixture.env, {
+					PATH: bin + delimiter + fixture.env.PATH,
+					ARCHON_STARTS: starts,
+				});
+				const { client } = await fixture.connect();
+				await expect(
+					client.listModels({ signal: AbortSignal.timeout(15_000) }),
+				).rejects.toThrow(/service exited/i);
+				expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(
+					2,
+				);
+			},
+		);
+	},
+	deadline,
+);
+
 test(
 	"a named agent selects its own model and tools and preserves both sets of instructions",
 	async () => {

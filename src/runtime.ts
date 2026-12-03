@@ -28,6 +28,15 @@ class ServiceExit extends Error {
 	}
 }
 
+// V2.3.2 migrations can race in a fresh shared native data directory. Before
+// the stdio address exists there has been no session or model work, so a
+// single retry is safe. Any other exit keeps its original failure.
+function startupRetryReason(cause: unknown): string | undefined {
+	if (!(cause instanceof ServiceExit)) return undefined;
+	if (cause.code === null || cause.code === 0) return undefined;
+	return cause.message;
+}
+
 async function openService(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
@@ -108,13 +117,34 @@ async function openService(
 	}
 }
 
+async function startService(
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+	signal: AbortSignal | undefined,
+	retry: boolean,
+) {
+	try {
+		return await openService(cwd, env, signal);
+	} catch (cause) {
+		signal?.throwIfAborted();
+		if (!retry || startupRetryReason(cause) === undefined) throw cause;
+		return openService(cwd, env, signal);
+	}
+}
+
 export async function withService<T>(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	signal: AbortSignal | undefined,
 	use: (client: OpenCodeClient) => Promise<T>,
+	options: { retryStartup?: boolean } = {},
 ): Promise<T> {
-	const service = await openService(cwd, env, signal);
+	const service = await startService(
+		cwd,
+		env,
+		signal,
+		options.retryStartup === true,
+	);
 	const stop = () => {
 		void service.close();
 	};
@@ -364,18 +394,13 @@ export async function* runSession(
 			service = await openService(cwd, scope.env, options.abortSignal);
 		} catch (cause) {
 			options.abortSignal?.throwIfAborted();
-			if (
-				!(cause instanceof ServiceExit) ||
-				cause.code === null ||
-				cause.code === 0
-			)
-				throw cause;
-			// V2.3.2 migrations can race in a fresh shared native data directory.
+			const reason = startupRetryReason(cause);
+			if (reason === undefined) throw cause;
 			// Before the stdio address exists there has been no session or model work.
 			yield {
 				type: "warning",
 				code: "opencode.service_start_retry",
-				message: `${cause.message} before it published its address. Retrying startup once.`,
+				message: `${reason} before it published its address. Retrying startup once.`,
 			};
 			service = await openService(cwd, scope.env, options.abortSignal);
 		}
