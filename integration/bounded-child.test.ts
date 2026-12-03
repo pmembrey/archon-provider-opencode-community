@@ -72,7 +72,23 @@ process.exit(0);
 	const started = performance.now();
 	await expect(
 		waitForExitAndDrain(proc, proc.stderr, "pipe holder", 300),
-	).rejects.toThrow("pipe holder did not finish within 300 ms");
+	).rejects.toThrow(/pipe holder exited 0 but its stderr pipe did not close/);
 	expect(performance.now() - started).toBeLessThan(1_200);
 	expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
+});
+
+test("a pipe timeout keeps a known exit status and diagnostic", async () => {
+	const proc = child(`
+console.error("fixture diagnostic");
+const { spawn } = require("node:child_process");
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+  stdio: ["ignore", "ignore", "inherit"],
+});
+process.exit(4);
+`);
+	await expect(
+		waitForExitAndDrain(proc, proc.stderr, "failed pipe holder", 300),
+	).rejects.toThrow(
+		/failed pipe holder exited 4 but its stderr pipe did not close within 300 ms: fixture diagnostic/,
+	);
 });

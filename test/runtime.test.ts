@@ -22,7 +22,8 @@ function endpoint(
 		| "disconnect"
 		| "queued-interrupt"
 		| "queued-interrupt-cancel-fails"
-		| "queued-interrupt-cancel-gone" = "complete",
+		| "queued-interrupt-cancel-gone"
+		| "queued-interrupt-message-unknown" = "complete",
 ) {
 	const requests: Request[] = [];
 	const started = Promise.withResolvers<void>();
@@ -75,22 +76,32 @@ function endpoint(
 				{ headers: { "content-type": "text/event-stream" } },
 			);
 		}
-		if (path.endsWith("/inbox") && req.method === "GET")
-			return Response.json({
-				data:
-					mode === "queued-interrupt-cancel-fails"
-						? [
-								{
-									id: "this-prompt",
-									sessionID: session.id,
-									time: { created: 1 },
-									type: "user",
-									payload: { text: "first task" },
-									delivery: "queue",
-								},
-							]
-						: [],
-			});
+		if (path.includes("/message/") && req.method === "GET") {
+			if (mode === "queued-interrupt-message-unknown")
+				return Response.json(
+					{ error: { message: "message store unavailable" } },
+					{ status: 500 },
+				);
+			if (mode === "queued-interrupt-cancel-fails")
+				return Response.json({
+					data: {
+						id: "this-prompt",
+						sessionID: session.id,
+						time: { created: 1 },
+						type: "user",
+						text: "first task",
+					},
+				});
+			return Response.json(
+				{
+					_tag: "MessageNotFoundError",
+					sessionID: session.id,
+					messageID: "this-prompt",
+					message: "Message not found",
+				},
+				{ status: 404 },
+			);
+		}
 		if (path.includes("/inbox/") && req.method === "DELETE") {
 			if (mode.startsWith("queued-interrupt-cancel"))
 				return Response.json(
@@ -551,7 +562,7 @@ test("an interruption before delivery withdraws the queued prompt and settles", 
 	).toContain(`DELETE /api/session/${session.id}/inbox/this-prompt`);
 });
 
-test("an unconfirmed withdrawal fails explicitly and never claims the prompt is gone", async () => {
+test("a delivered prompt is reported as possibly run, never as withdrawn", async () => {
 	const native = endpoint(undefined, "queued-interrupt-cancel-fails");
 	const chunks = await Array.fromAsync(streamSession(native.client, base));
 	const result = chunks.at(-1);
@@ -561,13 +572,28 @@ test("an unconfirmed withdrawal fails explicitly and never claims the prompt is 
 		failure: { class: "unknown" },
 	});
 	if (result?.type !== "result") throw new Error("missing result");
-	expect(result.errors?.join(" ")).toContain("could not confirm");
-	expect(result.errors?.join(" ")).toContain(
-		"may still run on a later request",
+	expect(result.errors?.join(" ")).toContain("delivered this turn's prompt");
+	expect(result.errors?.join(" ")).toContain("may already have run");
+	expect(result.errors?.join(" ")).not.toContain(
+		"withdrawing this turn's queued",
 	);
 	expect(
 		native.requests.map((req) => `${req.method} ${new URL(req.url).pathname}`),
-	).toContain(`GET /api/session/${session.id}/inbox`);
+	).toContain(`GET /api/session/${session.id}/message/this-prompt`);
+});
+
+test("an unreadable message store is reported as possibly run", async () => {
+	const native = endpoint(undefined, "queued-interrupt-message-unknown");
+	const chunks = await Array.fromAsync(streamSession(native.client, base));
+	const result = chunks.at(-1);
+	expect(result).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: { class: "unknown" },
+	});
+	if (result?.type !== "result") throw new Error("missing result");
+	expect(result.errors?.join(" ")).toContain("could not confirm");
+	expect(result.errors?.join(" ")).toContain("may already have run");
 });
 
 test("a failed cancel that removed the prompt still reports the withdrawal", async () => {

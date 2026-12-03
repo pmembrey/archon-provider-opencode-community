@@ -119,6 +119,13 @@ export async function waitForExitAndDrain(
 		if (outcome === "timeout") {
 			await terminate(child);
 			await reader.cancel().catch(() => undefined);
+			// The child may have exited while a descendant kept the pipe open.
+			// Preserve its status and any diagnostic alongside the pipe timeout.
+			const stderrText = (await drained.catch(() => text)).trim();
+			if (child.exitCode !== null)
+				throw new Error(
+					`${label} exited ${child.exitCode} but its stderr pipe did not close within ${timeoutMs} ms${stderrText ? `: ${stderrText}` : ""}`,
+				);
 			throw childTimeout(label, timeoutMs);
 		}
 		return outcome[1];
