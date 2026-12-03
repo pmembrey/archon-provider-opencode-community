@@ -130,14 +130,19 @@ the evidence for each one:
 - Preflight all existing release assets, including `checksums.txt`, before
   uploading any missing file. A retry must never publish a binary whose
   checksum file already differs.
-- A release lookup must distinguish confirmed absence from an existing draft
-  and from an indeterminate response. Only a successful, empty, draft-aware
-  list is absence; read and validate the draft flag as a JSON boolean and use
-  the resolved release ID for inventory reads.
-- A tag can carry both a draft and a published release. Resolve the tag to
-  exactly one release before any mutation; if more than one release shares the
-  tag, stop and name them instead of letting `gh release upload`/`edit` resolve
-  the tag again.
+- A release lookup must list releases including drafts, then count matches for
+  the requested tag. Zero matches is the only state that permits
+  `release create`; an empty repository list is not required, because other
+  releases may exist.
+- Exactly one match must resolve to a valid positive numeric release ID before
+  any write. Use that ID for inventory reads and validate the draft flag as a
+  JSON boolean. Creating a release is itself a mutation, so the
+  no-writes-before-resolution rule applies to every other path.
+- Multiple matches, an unusable ID, or a failed lookup must stop before any
+  create, upload, or edit. A failed lookup is not absence, and a draft is not a
+  missing release. A tag can carry both a draft and a published release, so do
+  not let `gh release upload`/`edit` resolve the tag again after choosing a
+  release.
 - Validate every local entry once, including broken symlinks, and create the
   release from that validated list rather than a second glob.
 - Resolve a release tag to one commit SHA, build and publish from that SHA, and
