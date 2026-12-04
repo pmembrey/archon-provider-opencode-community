@@ -123,19 +123,26 @@ export async function waitForExitAndDrain(
 			// Capture what actually stalled before terminating the child: a clean
 			// SIGTERM exit must not be reported as the original timeout.
 			const exitBefore = child.exitCode;
+			const signalBefore = child.signalCode;
 			const stderrFinished = stderrDone;
 			await terminate(child);
 			await reader.cancel().catch(() => undefined);
 			const stderrText = (await drained.catch(() => text)).trim();
-			if (exitBefore !== null && !stderrFinished)
+			const ended =
+				exitBefore !== null
+					? `exited ${exitBefore}`
+					: signalBefore !== null
+						? `exited from ${signalBefore}`
+						: undefined;
+			if (ended !== undefined && !stderrFinished)
 				throw new Error(
-					`${label} exited ${exitBefore} but its stderr pipe did not close within ${timeoutMs} ms${stderrText ? `: ${stderrText}` : ""}`,
+					`${label} ${ended} but its stderr pipe did not close within ${timeoutMs} ms${stderrText ? `: ${stderrText}` : ""}`,
 				);
-			if (exitBefore === null && stderrFinished)
+			if (ended === undefined && stderrFinished)
 				throw new Error(
 					`${label} did not exit within ${timeoutMs} ms after its stderr closed`,
 				);
-			if (exitBefore === null)
+			if (ended === undefined)
 				throw new Error(
 					`${label} did not exit and its stderr pipe stayed open within ${timeoutMs} ms`,
 				);

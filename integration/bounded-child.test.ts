@@ -105,3 +105,21 @@ test("a live child after stderr EOF is reported as the exit timeout", async () =
 	);
 	expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
 });
+
+test("a child killed by a signal keeps the signal and diagnostic", async () => {
+	const proc = child(`
+console.error("diagnostic");
+const { spawn } = require("node:child_process");
+spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
+  stdio: ["ignore", "ignore", "inherit"],
+});
+setInterval(() => {}, 1000);
+`);
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	proc.kill("SIGTERM");
+	await expect(
+		waitForExitAndDrain(proc, proc.stderr, "signalled fixture", 400),
+	).rejects.toThrow(
+		/signalled fixture exited from SIGTERM but its stderr pipe did not close within 400 ms: diagnostic/,
+	);
+});
