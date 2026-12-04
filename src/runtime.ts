@@ -403,28 +403,34 @@ async function withdrawalOutcome(
 	sessionID: string,
 	inboxID: string,
 ): Promise<"withdrawn" | "delivered" | "queued" | "unknown"> {
-	try {
-		await client.session.message.get(
-			{ sessionID, messageID: inboxID },
-			{ signal: AbortSignal.timeout(2_000) },
-		);
-		// A user message exists for this inbox item, so it was delivered and may
-		// have reached the model before the cancel.
-		return "delivered";
-	} catch (cause) {
-		if (!isMessageNotFoundError(cause)) return "unknown";
-	}
-	// A missing message does not prove withdrawal: the cancel itself may have
-	// failed before reaching OpenCode and left the item queued for the next request.
+	// Read the inbox first, then the message store even when the item was still
+	// queued. A delivery between the two reads must win: the inbox then looks empty
+	// and only the message proves the prompt ran.
+	let inboxState: "queued" | "gone" | "unknown";
 	try {
 		const inbox = await client.session.inbox.list(
 			{ sessionID },
 			{ signal: AbortSignal.timeout(2_000) },
 		);
-		return inbox.some((item) => item.id === inboxID) ? "queued" : "withdrawn";
+		inboxState = inbox.some((item) => item.id === inboxID) ? "queued" : "gone";
 	} catch {
-		return "unknown";
+		inboxState = "unknown";
 	}
+	let messageState: "delivered" | "absent" | "unknown";
+	try {
+		await client.session.message.get(
+			{ sessionID, messageID: inboxID },
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		messageState = "delivered";
+	} catch (cause) {
+		messageState = isMessageNotFoundError(cause) ? "absent" : "unknown";
+	}
+	if (messageState === "delivered") return "delivered";
+	if (messageState === "unknown") return "unknown";
+	if (inboxState === "queued") return "queued";
+	if (inboxState === "gone") return "withdrawn";
+	return "unknown";
 }
 
 export async function* runSession(

@@ -24,6 +24,7 @@ function endpoint(
 		| "queued-interrupt-cancel-fails"
 		| "queued-interrupt-cancel-gone"
 		| "queued-interrupt-cancel-still-queued"
+		| "queued-interrupt-delivery-between-reads"
 		| "queued-interrupt-message-unknown" = "complete",
 ) {
 	const requests: Request[] = [];
@@ -83,7 +84,10 @@ function endpoint(
 					{ error: { message: "message store unavailable" } },
 					{ status: 500 },
 				);
-			if (mode === "queued-interrupt-cancel-fails")
+			if (
+				mode === "queued-interrupt-cancel-fails" ||
+				mode === "queued-interrupt-delivery-between-reads"
+			)
 				return Response.json({
 					data: {
 						id: "this-prompt",
@@ -106,7 +110,8 @@ function endpoint(
 		if (path.endsWith("/inbox") && req.method === "GET")
 			return Response.json({
 				data:
-					mode === "queued-interrupt-cancel-still-queued"
+					mode === "queued-interrupt-cancel-still-queued" ||
+					mode === "queued-interrupt-delivery-between-reads"
 						? [
 								{
 									id: "this-prompt",
@@ -643,4 +648,27 @@ test("a failed cancel that leaves the prompt queued warns it may run later", asy
 	expect(
 		native.requests.map((req) => `${req.method} ${new URL(req.url).pathname}`),
 	).toContain(`GET /api/session/${session.id}/inbox`);
+});
+
+test("a delivery between the inbox and message reads wins", async () => {
+	const native = endpoint(undefined, "queued-interrupt-delivery-between-reads");
+	const chunks = await Array.fromAsync(streamSession(native.client, base));
+	const result = chunks.at(-1);
+	expect(result).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: { class: "unknown" },
+	});
+	if (result?.type !== "result") throw new Error("missing result");
+	expect(result.errors?.join(" ")).toContain("delivered this turn's prompt");
+	expect(result.errors?.join(" ")).toContain("may already have run");
+	const paths = native.requests.map(
+		(req) => `${req.method} ${new URL(req.url).pathname}`,
+	);
+	const inboxRead = paths.indexOf(`GET /api/session/${session.id}/inbox`);
+	const messageRead = paths.indexOf(
+		`GET /api/session/${session.id}/message/this-prompt`,
+	);
+	expect(inboxRead).toBeGreaterThanOrEqual(0);
+	expect(messageRead).toBeGreaterThan(inboxRead);
 });
