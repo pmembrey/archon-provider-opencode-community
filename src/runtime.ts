@@ -9,6 +9,7 @@ import type {
 	ResultChunk,
 } from "@archon/provider-contract";
 import {
+	isMessageNotFoundError,
 	isSessionNotFoundError,
 	OpenCode,
 	type OpenCodeClient,
@@ -322,6 +323,35 @@ export async function* streamSession(
 				break;
 			}
 			const chunks = observed.accept(event.value);
+			if (!observed.done && observed.withdrawal) {
+				// The queued prompt would otherwise sit in the inbox forever after
+				// another prompt failed, and the caller would never settle. Cancelling
+				// is not proof of withdrawal: another client can wake the session and
+				// deliver the prompt between the failure and this cancel. Ask the
+				// message store whether that exact inbox item became a message.
+				try {
+					await client.session.inbox.cancel(
+						{ sessionID, inboxID: inbox.id },
+						{ signal: AbortSignal.timeout(2_000) },
+					);
+				} catch {
+					// Reconcile below; a failed cancel says nothing about delivery.
+				}
+				const outcome = await withdrawalOutcome(client, sessionID, inbox.id);
+				const failure: ProviderFailure =
+					outcome === "withdrawn"
+						? observed.withdrawal
+						: {
+								class: "unknown",
+								evidence:
+									outcome === "delivered"
+										? `OpenCode delivered this turn's prompt (inbox ${inbox.id}) before it could be withdrawn; it may already have run, so its work must not be retried blindly`
+										: outcome === "queued"
+											? `OpenCode could not cancel this turn's prompt (inbox ${inbox.id}); it is still queued and may run on a later request, so its work must not be retried blindly`
+											: `OpenCode could not confirm that this turn's prompt (inbox ${inbox.id}) was withdrawn; it may already have run or may run on a later request, so its work must not be retried blindly`,
+							};
+				chunks.push(...observed.close(failure));
+			}
 			if (
 				observed.done &&
 				(event.value.type === "session.execution.succeeded" ||
@@ -366,6 +396,41 @@ export async function* streamSession(
 		result = chunk;
 		return [];
 	}
+}
+
+async function withdrawalOutcome(
+	client: OpenCodeClient,
+	sessionID: string,
+	inboxID: string,
+): Promise<"withdrawn" | "delivered" | "queued" | "unknown"> {
+	// Read the inbox first, then the message store even when the item was still
+	// queued. A delivery between the two reads must win: the inbox then looks empty
+	// and only the message proves the prompt ran.
+	let inboxState: "queued" | "gone" | "unknown";
+	try {
+		const inbox = await client.session.inbox.list(
+			{ sessionID },
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		inboxState = inbox.some((item) => item.id === inboxID) ? "queued" : "gone";
+	} catch {
+		inboxState = "unknown";
+	}
+	let messageState: "delivered" | "absent" | "unknown";
+	try {
+		await client.session.message.get(
+			{ sessionID, messageID: inboxID },
+			{ signal: AbortSignal.timeout(2_000) },
+		);
+		messageState = "delivered";
+	} catch (cause) {
+		messageState = isMessageNotFoundError(cause) ? "absent" : "unknown";
+	}
+	if (messageState === "delivered") return "delivered";
+	if (messageState === "unknown") return "unknown";
+	if (inboxState === "queued") return "queued";
+	if (inboxState === "gone") return "withdrawn";
+	return "unknown";
 }
 
 export async function* runSession(

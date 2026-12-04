@@ -4,6 +4,7 @@ import type {
 	SessionInboxItem,
 	V2Event,
 } from "@opencode/client";
+import type { ValidateFunction } from "ajv";
 import { STRUCTURED_TOOL } from "../src/constants";
 import {
 	aggregateUsage,
@@ -384,14 +385,16 @@ test("a broken stream flushes unfinished text and reasoning once and prefers a c
 	});
 });
 
-test("a setup failure before inbox delivery is attributed only after enqueue and execution start", () => {
+test("a failure before this turn's prompt is delivered withdraws the queued prompt", () => {
 	const turn = new ObservedTurn(sessionID, "submitted");
 	const fail = () =>
 		event("session.execution.failed", {
 			sessionID,
 			error: { type: "provider.no-route", message: "Route unavailable" },
 		});
+	// No prompt is queued yet, so another execution's failure is not ours.
 	expect(turn.accept(fail())).toEqual([]);
+	expect(turn.withdrawal).toBeUndefined();
 	turn.accept(
 		event("session.inbox.enqueued", {
 			sessionID,
@@ -399,11 +402,73 @@ test("a setup failure before inbox delivery is attributed only after enqueue and
 			item: { type: "user", payload: { text: "fixture" }, delivery: "queue" },
 		}),
 	);
+	// The failed execution cannot be this turn's because its prompt never ran.
 	expect(turn.accept(fail())).toEqual([]);
-	turn.accept(event("session.execution.started", { sessionID }));
-	expect(turn.accept(fail())[0]).toMatchObject({
+	expect(turn.done).toBe(false);
+	const evidence = turn.withdrawal?.evidence ?? "";
+	expect(turn.withdrawal?.class).toBe("unknown");
+	expect(evidence).toMatch(/failed another prompt/u);
+	expect(evidence).toMatch(/queued prompt/u);
+});
+
+test("an interrupted execution before delivery withdraws the queued prompt", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	turn.accept(
+		event("session.inbox.enqueued", {
+			sessionID,
+			inboxID: "submitted",
+			item: { type: "user", payload: { text: "fixture" }, delivery: "queue" },
+		}),
+	);
+	expect(
+		turn.accept(
+			event("session.execution.interrupted", { sessionID, reason: "user" }),
+		),
+	).toEqual([]);
+	expect(turn.done).toBe(false);
+	const evidence = turn.withdrawal?.evidence ?? "";
+	expect(turn.withdrawal?.class).toBe("unknown");
+	expect(evidence).toMatch(/interrupted another execution/u);
+});
+
+test("a delivered failure is attributed as this turn's failure", () => {
+	const turn = begin();
+	expect(
+		turn.accept(
+			event("session.execution.failed", {
+				sessionID,
+				error: { type: "provider.no-route", message: "Route unavailable" },
+			}),
+		)[0],
+	).toMatchObject({
 		type: "result",
 		failure: { class: "misconfigured" },
+	});
+	expect(turn.withdrawal).toBeUndefined();
+});
+
+test("the success case keeps the queued prompt for the next execution", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	turn.accept(
+		event("session.inbox.enqueued", {
+			sessionID,
+			inboxID: "submitted",
+			item: { type: "user", payload: { text: "fixture" }, delivery: "queue" },
+		}),
+	);
+	const chunks = turn.accept(
+		event("session.execution.succeeded", { sessionID }),
+	);
+	expect(chunks).toEqual([]);
+	expect(turn.done).toBe(false);
+	expect(turn.withdrawal).toBeUndefined();
+	// The earlier success delivers this prompt next; it then runs normally.
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(text("own result"));
+	expect(turn.accept(end())[0]).toMatchObject({
+		type: "result",
+		text: "own result",
 	});
 });
 
@@ -1271,4 +1336,27 @@ test("bound keywords this package does not support fail before inference", () =>
 				required: ["at"],
 			}),
 		).toThrow(new RegExp(`unknown keyword: "${keyword}"`, "u"));
+});
+
+test("a throwing validator produces one terminal result with the original error", () => {
+	const turn = new ObservedTurn(sessionID, "submitted", (() => {
+		throw new Error("validator exploded");
+	}) as unknown as ValidateFunction);
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(inputStart("out", STRUCTURED_TOOL));
+	turn.accept(called("out", { answer: 1 }));
+	turn.accept(success("out", "recorded"));
+	const chunks = turn.accept(end());
+	expect(chunks.filter((chunk) => chunk.type === "result")).toHaveLength(1);
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		failure: {
+			class: "unknown",
+			evidence: expect.stringContaining("validator exploded"),
+		},
+	});
+	// The single result is final; a later close adds nothing.
+	expect(turn.accept(end())).toEqual([]);
 });

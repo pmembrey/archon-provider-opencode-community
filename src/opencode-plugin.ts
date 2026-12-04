@@ -319,7 +319,9 @@ export default {
 			}
 			const state = turns.get(event.sessionID);
 			if (!state) {
-				delete event.tools[settings.tool];
+				// Only a registered bridge tool is ours to hide. Without a schema the
+				// bridge registers nothing, so a same-named native tool stays.
+				if (schema) delete event.tools[settings.tool];
 				return;
 			}
 			if (settings.system)

@@ -23,6 +23,15 @@ cd "$(dirname "$0")/.." || {
 gitleaks=${GITLEAKS_BIN:-gitleaks}
 trufflehog=${TRUFFLEHOG_BIN:-trufflehog}
 
+verbose=${SECRET_SCAN_VERBOSE:-0}
+ci_log=0
+# Raw trufflehog findings must never reach CI logs, including when a verbose
+# request is inherited from the environment. Local runs can still opt in.
+if [ "${GITHUB_ACTIONS:-}" = "true" ] || [ "${CI:-}" = "true" ]; then
+	ci_log=1
+	verbose=0
+fi
+
 gitleaks_status="not run"
 trufflehog_status="not run"
 missing=0
@@ -46,7 +55,10 @@ if ! command -v "$trufflehog" >/dev/null 2>&1; then
 else
 	echo "== trufflehog =="
 	trufflehog_status=0
-	if [ "${SECRET_SCAN_VERBOSE:-0}" = "1" ]; then
+	if [ "$ci_log" -eq 1 ]; then
+		"$trufflehog" git file://. --only-verified --fail --no-update >/dev/null 2>&1 ||
+			trufflehog_status=$?
+	elif [ "$verbose" = "1" ]; then
 		"$trufflehog" git file://. --only-verified --fail --no-update ||
 			trufflehog_status=$?
 	else

@@ -518,8 +518,8 @@ export class ObservedTurn {
 	private readonly text: string[] = [];
 	private readonly validate?: ValidateFunction;
 	private submitted = false;
-	private startedAfterSubmit = false;
 	private delivered = false;
+	private withdrawalFailure?: ProviderFailure;
 	private structured?: Tool["input"];
 	private model?: string;
 	private stopReason?: ProviderStopReason;
@@ -602,7 +602,6 @@ export class ObservedTurn {
 				return [];
 			}
 			case "session.execution.started":
-				this.startedAfterSubmit = this.submitted;
 				return [];
 			case "session.inbox.delivered": {
 				const { inboxID } = event.data;
@@ -610,10 +609,7 @@ export class ObservedTurn {
 					this.delivered = true;
 					return [];
 				}
-				if (!this.delivered) {
-					this.startedAfterSubmit = false;
-					return [];
-				}
+				if (!this.delivered) return [];
 				const item = this.inboxItems.get(inboxID);
 				// Accept only a prompt this turn tagged itself or a report from a child
 				// session this turn started. An untagged synthetic, a compaction or a
@@ -654,19 +650,33 @@ export class ObservedTurn {
 							true,
 						)
 					: [];
-			case "session.execution.failed":
-				return this.delivered || this.startedAfterSubmit
-					? this.close(failureFromError(event.data.error))
-					: [];
-			case "session.execution.interrupted":
-				if (!this.delivered && !this.startedAfterSubmit) return [];
-				return this.close(
-					{
-						class: event.data.reason === "shutdown" ? "transient" : "unknown",
-						evidence: `OpenCode execution interrupted (${event.data.reason})`,
-					},
-					event.data.reason === "user",
+			case "session.execution.failed": {
+				if (this.delivered)
+					return this.close(failureFromError(event.data.error));
+				// A failure before this turn's prompt was delivered cannot be its
+				// result: another prompt's execution failed while this one waited in
+				// the inbox, which leaves OpenCode idle with the prompt still queued.
+				if (!this.submitted) return [];
+				this.withdraw(
+					`OpenCode failed another prompt before this turn ran (${failureFromError(event.data.error).evidence})`,
 				);
+				return [];
+			}
+			case "session.execution.interrupted": {
+				if (this.delivered)
+					return this.close(
+						{
+							class: event.data.reason === "shutdown" ? "transient" : "unknown",
+							evidence: `OpenCode execution interrupted (${event.data.reason})`,
+						},
+						event.data.reason === "user",
+					);
+				if (!this.submitted) return [];
+				this.withdraw(
+					"OpenCode interrupted another execution before this turn ran",
+				);
+				return [];
+			}
 		}
 		if (!this.delivered) return [];
 		if (event.type === "session.execution.succeeded") return this.finish();
@@ -835,6 +845,18 @@ export class ObservedTurn {
 		return closeTool(tool, "completed", content, exitCode);
 	}
 
+	/** Set once a failure left this turn's prompt queued and must be withdrawn. */
+	get withdrawal(): ProviderFailure | undefined {
+		return this.done ? undefined : this.withdrawalFailure;
+	}
+
+	private withdraw(reason: string): void {
+		this.withdrawalFailure ??= {
+			class: "unknown",
+			evidence: `${reason}; withdrawing this turn's queued prompt`,
+		};
+	}
+
 	close(failure: ProviderFailure, cancelled = false): MessageChunk[] {
 		if (cancelled) this.stopReason = "cancelled";
 		return this.finish(failure);
@@ -860,18 +882,32 @@ export class ObservedTurn {
 				}
 			}
 		}
-		if (
-			!failure &&
-			this.validate &&
-			(this.structured === undefined || !this.validate(this.structured))
-		) {
-			failure = {
-				class: "schema_unmet",
-				evidence:
-					this.structured === undefined
-						? "OpenCode completed without submitting a structured result"
-						: "OpenCode submitted a result that did not match the requested schema",
-			};
+		if (!failure && this.validate) {
+			let valid = false;
+			let thrown: unknown;
+			try {
+				valid = this.structured !== undefined && this.validate(this.structured);
+			} catch (cause) {
+				// A validator that throws must not leave the turn without a result.
+				thrown = cause;
+			}
+			if (thrown !== undefined) {
+				// The validator never reached a verdict, so the output is not known to
+				// be invalid; an unexpected exception must not trigger the model retry
+				// policy that schema_unmet selects.
+				failure = {
+					class: "unknown",
+					evidence: `OpenCode submitted a result that could not be validated (${thrown instanceof Error ? thrown.message : String(thrown)})`,
+				};
+			} else if (!valid) {
+				failure = {
+					class: "schema_unmet",
+					evidence:
+						this.structured === undefined
+							? "OpenCode completed without submitting a structured result"
+							: "OpenCode submitted a result that did not match the requested schema",
+				};
+			}
 		}
 		const result: ResultChunk = {
 			type: "result",

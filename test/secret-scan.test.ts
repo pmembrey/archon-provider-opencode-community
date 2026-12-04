@@ -18,7 +18,9 @@ async function runScan(
 	missing: "gitleaks" | "trufflehog" | undefined,
 	extraEnv: Record<string, string> = {},
 ) {
-	const env = {
+	// The runner environment may already be a CI run; every test sets the
+	// scanner environment it needs explicitly.
+	const env: Record<string, string | undefined> = {
 		...process.env,
 		GITLEAKS_BIN:
 			missing === "gitleaks"
@@ -28,8 +30,11 @@ async function runScan(
 			missing === "trufflehog"
 				? join(dir, "missing-trufflehog")
 				: join(dir, "trufflehog"),
-		...extraEnv,
 	};
+	delete env.CI;
+	delete env.GITHUB_ACTIONS;
+	delete env.SECRET_SCAN_VERBOSE;
+	Object.assign(env, extraEnv);
 	const proc = Bun.spawn(["sh", "scripts/secret-scan.sh"], {
 		cwd: repoRoot,
 		env,
@@ -142,5 +147,41 @@ test("both scanners missing reports the combined failure", async () => {
 		expect(stderr.match(/missing scanner/g)?.length).toBe(2);
 		expect(stderr).toContain("one or more scanners are missing");
 		expect(exitCode).toBe(2);
+	});
+});
+
+const ciModes = [
+	["GitHub Actions", { GITHUB_ACTIONS: "true" }],
+	["generic CI", { CI: "true" }],
+] as const;
+
+test("CI suppresses verbose trufflehog output", async () => {
+	await withScanners(0, 0, undefined, async (dir) => {
+		for (const [mode, override] of ciModes) {
+			const result = await runScan(dir, undefined, {
+				...override,
+				SECRET_SCAN_VERBOSE: "1",
+			});
+			expect(result.exitCode, mode).toBe(0);
+			expect(result.stdout + result.stderr, mode).not.toContain(
+				"trufflehog ran",
+			);
+		}
+	});
+});
+
+test("CI hiding trufflehog output still reports a failure", async () => {
+	await withScanners(0, 1, undefined, async (dir) => {
+		for (const [mode, override] of ciModes) {
+			const result = await runScan(dir, undefined, {
+				...override,
+				SECRET_SCAN_VERBOSE: "1",
+			});
+			expect(result.exitCode, mode).toBe(1);
+			expect(result.stdout + result.stderr, mode).not.toContain(
+				"trufflehog ran",
+			);
+			expect(result.stderr, mode).toContain("trufflehog: 1");
+		}
 	});
 });

@@ -14,6 +14,18 @@ export function parseModelRef(value: unknown): ModelRef {
 	return { providerID: parts[1].trimEnd(), id: parts[2].trimEnd() };
 }
 
+// The advertised ID is `providerID/nativeID` and must parse back to the same
+// two values. Padding or a slash in the provider changes what selecting the
+// entry resolves to, so an entry that cannot round-trip is not representable.
+function roundTrips(providerID: string, id: string): boolean {
+	try {
+		const parsed = parseModelRef(`${providerID}/${id}`);
+		return parsed.providerID === providerID && parsed.id === id;
+	} catch {
+		return false;
+	}
+}
+
 export async function listChatModels(
 	client: OpenCodeClient,
 	cwd: string,
@@ -38,7 +50,8 @@ export async function listChatModels(
 				typeof m.id !== "string" ||
 				m.id.trim().length === 0 ||
 				typeof m.name !== "string" ||
-				m.name.trim().length === 0,
+				m.name.trim().length === 0 ||
+				!roundTrips(m.providerID, m.id),
 		)
 	)
 		throw new Error("OpenCode returned an invalid model catalog");
