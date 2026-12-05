@@ -29,7 +29,7 @@ export interface CompletionRequest {
 export interface Fixture {
 	cwd: string;
 	env: NodeJS.ProcessEnv;
-	/** The OpenCode executable the service under test runs. */
+	/** The OpenCode executable the service under test runs, as an absolute path. */
 	cli: string;
 	connect(): Promise<{
 		client: Awaited<ReturnType<typeof connectProvider>>;
@@ -268,7 +268,7 @@ export async function withFixture(
 				...extraConfig,
 			}),
 		);
-		await body({ cwd, env, cli, connect });
+		await body({ cwd, env, cli: resolve(cli), connect });
 	} catch (cause) {
 		bodyError = cause;
 		bodyFailed = true;
