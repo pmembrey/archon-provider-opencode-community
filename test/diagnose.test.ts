@@ -44,7 +44,7 @@ async function diagnoseReal(script: string, mode: number) {
 }
 
 test("accepts every supported 2.x OpenCode version", async () => {
-	for (const version of ["2.3.2", "2.4.1", "2.4.3"]) {
+	for (const version of ["2.4.3", "2.4.4", "2.4.5"]) {
 		const { checks } = await diagnoseWith(`opencode v${version}\n`);
 		expect(checks[0]).toMatchObject({
 			id: "opencode-runtime",
@@ -55,11 +55,11 @@ test("accepts every supported 2.x OpenCode version", async () => {
 });
 
 test("rejects versions outside the supported range", async () => {
-	for (const version of ["2.0.0", "2.2.9", "3.0.0"]) {
+	for (const version of ["2.0.0", "2.3.2", "2.4.2", "3.0.0"]) {
 		const { checks } = await diagnoseWith(`opencode v${version}\n`);
 		expect(checks[0]).toMatchObject({ status: "fail" });
 		expect(checks[0].message).toContain(SUPPORTED_OPENCODE_RANGE);
-		expect(checks[0].remedy).toContain("2.3.2");
+		expect(checks[0].remedy).toContain("2.4.3");
 	}
 });
 
@@ -102,7 +102,7 @@ test.skipIf(process.platform === "win32")(
 	"reports a non-executable PATH entry as not executable",
 	async () => {
 		const { checks } = await diagnoseReal(
-			"#!/bin/sh\necho 'opencode v2.3.2'\n",
+			"#!/bin/sh\necho 'opencode v2.4.3'\n",
 			0o644,
 		);
 		expect(checks[0]).toMatchObject({ status: "fail" });
@@ -126,7 +126,7 @@ test.skipIf(process.platform === "win32")(
 	"rejects a real version followed by trailing text",
 	async () => {
 		const { checks } = await diagnoseReal(
-			"#!/bin/sh\necho 'opencode v2.3.2 junk'\n",
+			"#!/bin/sh\necho 'opencode v2.4.3 junk'\n",
 			0o755,
 		);
 		expect(checks[0]).toMatchObject({ status: "fail" });
@@ -138,11 +138,11 @@ test.skipIf(process.platform === "win32")(
 	"accepts a complete version from a real executable",
 	async () => {
 		const { checks } = await diagnoseReal(
-			"#!/bin/sh\necho 'opencode v2.3.2'\n",
+			"#!/bin/sh\necho 'opencode v2.4.3'\n",
 			0o755,
 		);
 		expect(checks[0]).toMatchObject({ status: "ok" });
-		expect(checks[0].message).toContain("OpenCode 2.3.2");
+		expect(checks[0].message).toContain("OpenCode 2.4.3");
 	},
 );
 
@@ -150,6 +150,6 @@ test("propagates cancellation instead of reporting a failed check", async () => 
 	const controller = new AbortController();
 	controller.abort(new Error("stop diagnosis"));
 	await expect(
-		diagnoseWith("opencode v2.3.2\n", { signal: controller.signal }),
+		diagnoseWith("opencode v2.4.3\n", { signal: controller.signal }),
 	).rejects.toThrow("stop diagnosis");
 });

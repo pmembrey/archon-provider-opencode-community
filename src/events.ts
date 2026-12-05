@@ -442,6 +442,14 @@ function shellJobID(metadata: unknown): string | undefined {
 	return undefined;
 }
 
+// A backgrounded Code Mode execute call returns metadata.jobID, and the job's
+// completion report names the same ID under metadata.source "codemode".
+function codeModeJobID(metadata: unknown): string | undefined {
+	if (metadata === null || typeof metadata !== "object") return undefined;
+	const value = (metadata as Record<string, unknown>).jobID;
+	return typeof value === "string" && value ? value : undefined;
+}
+
 function shellCreated(data: unknown):
 	| {
 			id: string;
@@ -466,8 +474,8 @@ function shellCreated(data: unknown):
 }
 
 // Another client can only send a user prompt. OpenCode-authored synthetics are
-// accepted only when they report a child session or a background job this turn
-// actually started.
+// accepted only when they report a child session or a background job (shell or
+// Code Mode) this turn actually started.
 function inboxItemInfo(
 	item: SessionInboxItem,
 	ownTurnToken: string | undefined,
@@ -476,6 +484,7 @@ function inboxItemInfo(
 	own: boolean;
 	childID?: string;
 	shellID?: string;
+	jobID?: string;
 } {
 	if (item.type === "user") {
 		const metadata = item.payload.metadata;
@@ -498,7 +507,9 @@ function inboxItemInfo(
 				: undefined;
 		const shellID =
 			metadata?.source === "shell" ? shellJobID(metadata) : undefined;
-		return { type: item.type, own: false, childID, shellID };
+		const jobID =
+			metadata?.source === "codemode" ? codeModeJobID(metadata) : undefined;
+		return { type: item.type, own: false, childID, shellID, jobID };
 	}
 	return { type: item.type, own: false };
 }
@@ -509,6 +520,7 @@ export class ObservedTurn {
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
 	private readonly backgroundShells = new Set<string>();
+	private readonly backgroundJobs = new Set<string>();
 	private readonly operatorShells = new Set<string>();
 	private readonly toolCallIDs = new Set<string>();
 	private readonly inboxItems = new Map<
@@ -622,13 +634,17 @@ export class ObservedTurn {
 					!this.operatorShells.has(item.shellID)
 				)
 					return [];
+				// A backgrounded Code Mode execute call returns its job ID; the job's
+				// completion report names that ID. Only this turn's execute call can
+				// contribute an attributable job.
+				if (item?.jobID && this.backgroundJobs.has(item.jobID)) return [];
 				const origin = !item
 					? "unrecorded"
 					: item.childID
 						? "unverified child report"
 						: item.shellID && this.operatorShells.has(item.shellID)
 							? "operator shell"
-							: item.shellID
+							: item.shellID || item.jobID
 								? "unverified background job"
 								: item.type === "user"
 									? "another client"
@@ -834,6 +850,15 @@ export class ObservedTurn {
 			const shellID = shellJobID(event.data.metadata);
 			if (status === "running" && shellID && !this.operatorShells.has(shellID))
 				this.backgroundShells.add(shellID);
+		}
+		// A backgrounded Code Mode execute call returns its job ID at once, and the
+		// job's completion is delivered later as a synthetic item naming that ID.
+		// Both the explicit background option and the timeout move share this
+		// success shape, so the returned ID — not the requested input — marks the
+		// job that will report.
+		if (event.type === "session.tool.success" && tool.name === "execute") {
+			const jobID = codeModeJobID(event.data.metadata);
+			if (jobID) this.backgroundJobs.add(jobID);
 		}
 		// A retry accepted mid-turn must not replace the result Archon already has.
 		if (

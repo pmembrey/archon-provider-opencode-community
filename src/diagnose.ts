@@ -12,7 +12,7 @@ const exec = promisify(execFile);
 const TIMEOUT_MS = 10_000;
 const check = { id: "opencode-runtime", label: "OpenCode CLI" };
 const installRemedy =
-	"Install OpenCode 2.3.2 or newer within the 2.x series and add it to PATH.";
+	"Install OpenCode 2.4.3 or newer within the 2.x series and add it to PATH.";
 
 type ProbeOptions = { signal?: AbortSignal; timeout: number };
 export type VersionProbe = (

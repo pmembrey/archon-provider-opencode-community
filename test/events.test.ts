@@ -570,6 +570,30 @@ const childReport = (id: string, childID: string, source = "subagent") =>
 		},
 		delivery: "steer",
 	});
+// Attribution keys off metadata (source "codemode" plus jobID), not the body
+// tag: 2.4.x wraps the job output in <background-result>.
+const codeModeReport = (id: string, jobID: string, state = "completed") =>
+	enqueue(id, {
+		type: "synthetic",
+		payload: {
+			text: `<background-result kind="codemode" id="${jobID}" state="${state}">done</background-result>`,
+			description: "Script",
+			metadata: { source: "codemode", jobID, state },
+		},
+		delivery: "steer",
+	});
+const backgroundedScript = (id: string, jobID: string) => [
+	inputStart(id, "execute"),
+	called(id, {
+		code: 'const r = await tools.shell({ command: "sleep 5" }); return r;',
+		background: true,
+	}),
+	successWith(
+		id,
+		`Script ${jobID} is still running; its result will arrive in this session.`,
+		{ jobID },
+	),
+];
 
 test("a report from a child session this turn started keeps the turn open", () => {
 	const turn = begin();
@@ -831,6 +855,60 @@ test("a failed background shell call does not attribute its job", () => {
 			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
 		],
 	});
+});
+
+test("a backgrounded Code Mode job's report keeps the turn open", () => {
+	const turn = begin();
+	for (const e of backgroundedScript("bg-script", "cm-1")) turn.accept(e);
+	turn.accept(codeModeReport("report", "cm-1"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
+	turn.accept(start("continued"));
+	expect(turn.accept(text("after the job", "continued"))).toEqual([
+		{ type: "agent_message_chunk", text: "after the job" },
+	]);
+	const chunks = turn.accept(end());
+	expect(chunks.at(-1)).toMatchObject({
+		type: "result",
+		text: "after the job",
+	});
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+});
+
+test("a Code Mode job report from another job is not attributed", () => {
+	const turn = begin();
+	for (const e of backgroundedScript("bg-script", "cm-1")) turn.accept(e);
+	turn.accept(codeModeReport("report", "cm-foreign"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("a foreground Code Mode execute does not attribute a job report", () => {
+	const turn = begin();
+	turn.accept(inputStart("fg-script", "execute"));
+	turn.accept(called("fg-script", { code: "return 1 + 1;" }));
+	turn.accept(success("fg-script", "2"));
+	turn.accept(codeModeReport("report", "cm-foreground"));
+	expect(turn.accept(deliver("report")).at(-1)).toMatchObject({
+		type: "result",
+		isError: true,
+		errors: [
+			"OpenCode delivered another inbox item during this turn (inbox report, type: synthetic, origin: unverified background job)",
+		],
+	});
+});
+
+test("an errored Code Mode job report from this turn's job keeps the turn open", () => {
+	const turn = begin();
+	for (const e of backgroundedScript("bg-script", "cm-1")) turn.accept(e);
+	turn.accept(codeModeReport("report", "cm-1", "error"));
+	expect(turn.accept(deliver("report"))).toEqual([]);
+	expect(turn.done).toBe(false);
 });
 
 test("a background job report after the first result keeps that result final", () => {

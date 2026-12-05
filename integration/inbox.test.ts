@@ -687,6 +687,18 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 			);
 		},
 		async (fixture) => {
+			// The installed CLI decides which behavior this test must observe, so
+			// a version that must produce a report cannot pass vacuously when one
+			// is missing.
+			const cli = Bun.spawnSync([fixture.cli, "--version"], {
+				env: fixture.env,
+				cwd: fixture.cwd,
+			});
+			expect(cli.exitCode).toBe(0);
+			const version = cli.stdout
+				.toString()
+				.trim()
+				.replace(/^opencode v/u, "");
 			const scope = await prepareConfig(
 				{ outputFormat: { type: "json_schema", schema } },
 				undefined,
@@ -727,6 +739,8 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 						let shellReportID: string | undefined;
 						let shellReportMetadata: Record<string, unknown> | undefined;
 						let deliveredMidTurn = false;
+						// The turn's first tool success is the Code Mode shell script.
+						let firstToolOutput: string | undefined;
 						while (!turn.done) {
 							const event = await withTimeout(
 								events.next(),
@@ -751,6 +765,16 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 									});
 							}
 							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id &&
+								firstToolOutput === undefined
+							)
+								firstToolOutput = value.data.content
+									.map((part) =>
+										part.type === "text" ? part.text : (part.name ?? part.mime),
+									)
+									.join("\n");
+							if (
 								value.type === "session.inbox.enqueued" &&
 								value.data.sessionID === session.id &&
 								value.data.item.type === "synthetic" &&
@@ -770,20 +794,33 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 						const result = chunks.at(-1);
 						if (result?.type !== "result")
 							throw new Error("Missing terminal result");
-						// The created shell must be the one the report names. 2.4.3 also
-						// names the enclosing call; 2.3.2 leaves the call ID undefined.
-						const created = createdShells.find(
-							(shell) => shell.id === shellReportMetadata?.shellID,
-						);
-						expect(created).toBeDefined();
-						if (created?.callID !== undefined)
-							expect(created.callID).toBe("code-mode-shell");
-						expect(deliveredMidTurn).toBe(true);
 						expect(result.failure).toBeUndefined();
 						expect(result.isError).toBeUndefined();
 						expect(result.structuredOutput).toEqual({
 							value: "code mode passed",
 						});
+						// 2.4.4 runs a Code Mode shell to completion inside execute and
+						// emits no inbox report; 2.4.3 moves the short-timeout shell to
+						// the background and reports it as a synthetic item.
+						if (Bun.semver.satisfies(version, ">=2.4.4")) {
+							// The shell ran inline: no report may arrive, the created
+							// shell is still observed, and the execute tool result
+							// carries the command's output.
+							expect(shellReportID).toBeUndefined();
+							expect(createdShells.length).toBeGreaterThan(0);
+							expect(firstToolOutput).toContain("done");
+						} else {
+							// 2.4.3 must deliver the matching shell report before the
+							// turn settles. The created shell must be the one the
+							// report names, and 2.4.3 names the enclosing call.
+							expect(shellReportID).toBeDefined();
+							const created = createdShells.find(
+								(shell) => shell.id === shellReportMetadata?.shellID,
+							);
+							expect(created).toBeDefined();
+							expect(created?.callID).toBe("code-mode-shell");
+							expect(deliveredMidTurn).toBe(true);
+						}
 					},
 				);
 			} finally {
@@ -794,6 +831,142 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 		{ experimental: { full_codemode: true } },
 	);
 }, 60_000);
+
+// A model can background a whole Code Mode execute call: OpenCode returns the
+// job ID at once and delivers the job's completion as a synthetic item naming
+// that same ID while the turn is still active. The report belongs to the turn
+// that started it; a turn that fails on its own job's report is the bug this
+// test pins.
+test("an explicitly backgrounded Code Mode execute keeps the turn open", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 3000) {} return "background work";',
+						background: true,
+					},
+					"background-script",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 8000) {} return "waited";',
+					},
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "background execute passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Background Code Mode execute",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the work in the background and submit the result",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						let returnedJobID: string | undefined;
+						let reportID: string | undefined;
+						let reportedJobID: string | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								45_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id
+							) {
+								const jobID = value.data.metadata?.jobID;
+								if (typeof jobID === "string" && jobID) returnedJobID = jobID;
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "codemode"
+							) {
+								reportID = value.data.inboxID;
+								reportedJobID = value.data.item.payload.metadata
+									.jobID as string;
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === reportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "background execute passed",
+						});
+						// The call returned its job, the job reported, and the report
+						// arrived mid-turn: the turn absorbed its own job's result.
+						expect(returnedJobID).toMatch(/^cm_/);
+						expect(reportID).toBeDefined();
+						expect(reportedJobID).toBe(returnedJobID);
+						expect(deliveredMidTurn).toBe(true);
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 90_000);
 
 // The operator can run a shell in the same session while the workflow has an
 // execute call open. That shell is announced through session.shell.started and
