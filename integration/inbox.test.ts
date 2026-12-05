@@ -687,6 +687,18 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 			);
 		},
 		async (fixture) => {
+			// The installed CLI decides which behavior this test must observe, so
+			// a version that must produce a report cannot pass vacuously when one
+			// is missing.
+			const cli = Bun.spawnSync([fixture.cli, "--version"], {
+				env: fixture.env,
+				cwd: fixture.cwd,
+			});
+			expect(cli.exitCode).toBe(0);
+			const version = cli.stdout
+				.toString()
+				.trim()
+				.replace(/^opencode v/u, "");
 			const scope = await prepareConfig(
 				{ outputFormat: { type: "json_schema", schema } },
 				undefined,
@@ -727,6 +739,8 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 						let shellReportID: string | undefined;
 						let shellReportMetadata: Record<string, unknown> | undefined;
 						let deliveredMidTurn = false;
+						// The turn's first tool success is the Code Mode shell script.
+						let firstToolOutput: string | undefined;
 						while (!turn.done) {
 							const event = await withTimeout(
 								events.next(),
@@ -750,6 +764,16 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 										callID: info.metadata.callID,
 									});
 							}
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id &&
+								firstToolOutput === undefined
+							)
+								firstToolOutput = value.data.content
+									.map((part) =>
+										part.type === "text" ? part.text : (part.name ?? part.mime),
+									)
+									.join("\n");
 							if (
 								value.type === "session.inbox.enqueued" &&
 								value.data.sessionID === session.id &&
@@ -776,19 +800,25 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 							value: "code mode passed",
 						});
 						// 2.4.4 runs a Code Mode shell to completion inside execute and
-						// emits no inbox report; earlier versions move it to the
-						// background and report it as a synthetic item.
-						if (shellReportID === undefined) {
+						// emits no inbox report; 2.4.3 moves the short-timeout shell to
+						// the background and reports it as a synthetic item.
+						if (Bun.semver.satisfies(version, ">=2.4.4")) {
+							// The shell ran inline: no report may arrive, the created
+							// shell is still observed, and the execute tool result
+							// carries the command's output.
+							expect(shellReportID).toBeUndefined();
 							expect(createdShells.length).toBeGreaterThan(0);
+							expect(firstToolOutput).toContain("done");
 						} else {
-							// The created shell must be the one the report names. 2.4.3
-							// also names the enclosing call; 2.3.2 leaves it undefined.
+							// 2.4.3 must deliver the matching shell report before the
+							// turn settles. The created shell must be the one the
+							// report names, and 2.4.3 names the enclosing call.
+							expect(shellReportID).toBeDefined();
 							const created = createdShells.find(
 								(shell) => shell.id === shellReportMetadata?.shellID,
 							);
 							expect(created).toBeDefined();
-							if (created?.callID !== undefined)
-								expect(created.callID).toBe("code-mode-shell");
+							expect(created?.callID).toBe("code-mode-shell");
 							expect(deliveredMidTurn).toBe(true);
 						}
 					},
