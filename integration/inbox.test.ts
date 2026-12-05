@@ -795,6 +795,142 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 	);
 }, 60_000);
 
+// A model can background a whole Code Mode execute call: OpenCode returns the
+// job ID at once and delivers the job's completion as a synthetic item naming
+// that same ID while the turn is still active. The report belongs to the turn
+// that started it; a turn that fails on its own job's report is the bug this
+// test pins.
+test("an explicitly backgrounded Code Mode execute keeps the turn open", async () => {
+	let steps = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			if (!req.tools?.length) return answer(req, "done");
+			steps++;
+			if (steps === 1)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 3000) {} return "background work";',
+						background: true,
+					},
+					"background-script",
+				);
+			if (steps === 2)
+				return callTool(
+					req,
+					"execute",
+					{
+						code: 'const start = Date.now(); while (Date.now() - start < 8000) {} return "waited";',
+					},
+					"hold",
+				);
+			return callTool(
+				req,
+				STRUCTURED_TOOL,
+				{ value: "background execute passed" },
+				"submit-result",
+			);
+		},
+		async (fixture) => {
+			const scope = await prepareConfig(
+				{ outputFormat: { type: "json_schema", schema } },
+				undefined,
+				fixture.env,
+			);
+			const abort = new AbortController();
+			try {
+				await withService(
+					fixture.cwd,
+					scope.env,
+					abort.signal,
+					async (client) => {
+						await scope.verifyScope(client, fixture.cwd);
+						const session = await client.session.create({
+							title: "Background Code Mode execute",
+							location: { directory: fixture.cwd },
+							model,
+						});
+						const events = client.event
+							.subscribe({ signal: abort.signal })
+							[Symbol.asyncIterator]();
+						const connected = await events.next();
+						if (connected.done || connected.value.type !== "server.connected")
+							throw new Error("OpenCode event stream failed to connect");
+						const inbox = await client.session.prompt({
+							sessionID: session.id,
+							text: "run the work in the background and submit the result",
+							delivery: "queue",
+							metadata: scope.metadata,
+						});
+						const token =
+							typeof scope.metadata?.archonTurn === "string"
+								? scope.metadata.archonTurn
+								: undefined;
+						const turn = new ObservedTurn(session.id, inbox.id, schema, token);
+						const chunks: MessageChunk[] = [];
+						let returnedJobID: string | undefined;
+						let reportID: string | undefined;
+						let reportedJobID: string | undefined;
+						let deliveredMidTurn = false;
+						while (!turn.done) {
+							const event = await withTimeout(
+								events.next(),
+								45_000,
+								"the turn did not finish",
+							);
+							if (event.done) break;
+							const value = event.value;
+							if (
+								value.type === "session.tool.success" &&
+								value.data.sessionID === session.id
+							) {
+								const jobID = value.data.metadata?.jobID;
+								if (typeof jobID === "string" && jobID) returnedJobID = jobID;
+							}
+							if (
+								value.type === "session.inbox.enqueued" &&
+								value.data.sessionID === session.id &&
+								value.data.item.type === "synthetic" &&
+								value.data.item.payload.metadata?.source === "codemode"
+							) {
+								reportID = value.data.inboxID;
+								reportedJobID = value.data.item.payload.metadata
+									.jobID as string;
+							}
+							const wasDone = turn.done;
+							if (
+								value.type === "session.inbox.delivered" &&
+								value.data.inboxID === reportID
+							)
+								deliveredMidTurn = !wasDone;
+							chunks.push(...turn.accept(value));
+						}
+						const result = chunks.at(-1);
+						if (result?.type !== "result")
+							throw new Error("Missing terminal result");
+						expect(result.failure).toBeUndefined();
+						expect(result.isError).toBeUndefined();
+						expect(result.structuredOutput).toEqual({
+							value: "background execute passed",
+						});
+						// The call returned its job, the job reported, and the report
+						// arrived mid-turn: the turn absorbed its own job's result.
+						expect(returnedJobID).toMatch(/^cm_/);
+						expect(reportID).toBeDefined();
+						expect(reportedJobID).toBe(returnedJobID);
+						expect(deliveredMidTurn).toBe(true);
+					},
+				);
+			} finally {
+				abort.abort();
+				await scope.cleanup();
+			}
+		},
+		{ experimental: { full_codemode: true } },
+	);
+}, 90_000);
+
 // The operator can run a shell in the same session while the workflow has an
 // execute call open. That shell is announced through session.shell.started and
 // must never be treated as a workflow job, even though its completion is
