@@ -30,8 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      OPENCODE_VERSION: 2.3.2
-      OPENCODE_SHA256: 563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0
+      OPENCODE_VERSION: 2.4.3
+      OPENCODE_SHA256: 1bf509e8055b00693bf14d1623fd74712a7c6c107565e2acf38044944e7535d7
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
