@@ -770,20 +770,27 @@ test("a Code Mode shell is attributed through shell.created", async () => {
 						const result = chunks.at(-1);
 						if (result?.type !== "result")
 							throw new Error("Missing terminal result");
-						// The created shell must be the one the report names. 2.4.3 also
-						// names the enclosing call; 2.3.2 leaves the call ID undefined.
-						const created = createdShells.find(
-							(shell) => shell.id === shellReportMetadata?.shellID,
-						);
-						expect(created).toBeDefined();
-						if (created?.callID !== undefined)
-							expect(created.callID).toBe("code-mode-shell");
-						expect(deliveredMidTurn).toBe(true);
 						expect(result.failure).toBeUndefined();
 						expect(result.isError).toBeUndefined();
 						expect(result.structuredOutput).toEqual({
 							value: "code mode passed",
 						});
+						// 2.4.4 runs a Code Mode shell to completion inside execute and
+						// emits no inbox report; earlier versions move it to the
+						// background and report it as a synthetic item.
+						if (shellReportID === undefined) {
+							expect(createdShells.length).toBeGreaterThan(0);
+						} else {
+							// The created shell must be the one the report names. 2.4.3
+							// also names the enclosing call; 2.3.2 leaves it undefined.
+							const created = createdShells.find(
+								(shell) => shell.id === shellReportMetadata?.shellID,
+							);
+							expect(created).toBeDefined();
+							if (created?.callID !== undefined)
+								expect(created.callID).toBe("code-mode-shell");
+							expect(deliveredMidTurn).toBe(true);
+						}
 					},
 				);
 			} finally {
