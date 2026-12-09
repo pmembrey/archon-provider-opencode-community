@@ -96,7 +96,9 @@ OPENCODE_V2_BIN=/path/to/2.5.1/opencode \
 bun run test:integration
 ```
 
-The differential compares against Archon's bundled V1 adapter across a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections: the bundled adapter echoes the user prompt as assistant text and omits the structured answer stored by V1, while this plugin returns the assistant's own text and the validated structured answer. The approved parity scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
+On macOS and Linux the V1 fixture uses an isolated `PATH`. Its SDK stops the server it started. The isolation prevents Archon 0.17.1's optional port lookup from killing a client connected to that server during teardown.
+
+The differential compares against Archon's bundled V1 adapter across a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections: the bundled adapter can echo the user prompt as assistant text and omits the structured answer stored by V1, while this plugin returns the assistant's own text and the validated structured answer. The approved parity scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
 
 On pushes to `main` and pull requests, CI runs the full integration suite with OpenCode 2.4.3 and 2.5.1 on both macOS arm64 and Linux x86_64. Each job verifies the release archive checksums and CLI versions, installs the compiled provider through Archon, and compares it with the bundled V1 adapter. CI also runs typecheck, lint and unit tests on Bun 1.3.14, and scans the full git history with checksum-pinned gitleaks and trufflehog (verified findings). [CI workflow](.github/workflows/ci.yml)
 
