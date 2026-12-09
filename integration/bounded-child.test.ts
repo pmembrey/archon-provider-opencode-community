@@ -13,6 +13,10 @@ function child(source: string) {
 	});
 }
 
+function shellChild(command: string) {
+	return Bun.spawn(["sh", "-c", command], { stdout: "ignore", stderr: "pipe" });
+}
+
 test("a normal child exits within the parent deadline", async () => {
 	const proc = child("process.exit(0)");
 	await waitForExit(proc, "normal fixture", 10_000);
@@ -62,13 +66,8 @@ test("stderr is drained under the exit deadline", async () => {
 });
 
 test("a descendant holding stderr cannot outlive the deadline", async () => {
-	const proc = child(`
-const { spawn } = require("node:child_process");
-spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
-  stdio: ["ignore", "ignore", "inherit"],
-});
-process.exit(0);
-`);
+	const proc = shellChild("sleep 2 & exit 0");
+	await proc.exited;
 	const started = performance.now();
 	await expect(
 		waitForExitAndDrain(proc, proc.stderr, "pipe holder", 300),
@@ -78,14 +77,8 @@ process.exit(0);
 });
 
 test("a pipe timeout keeps a known exit status and diagnostic", async () => {
-	const proc = child(`
-console.error("fixture diagnostic");
-const { spawn } = require("node:child_process");
-spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
-  stdio: ["ignore", "ignore", "inherit"],
-});
-process.exit(4);
-`);
+	const proc = shellChild("echo 'fixture diagnostic' >&2; sleep 2 & exit 4");
+	await proc.exited;
 	await expect(
 		waitForExitAndDrain(proc, proc.stderr, "failed pipe holder", 300),
 	).rejects.toThrow(
@@ -94,10 +87,7 @@ process.exit(4);
 });
 
 test("a live child after stderr EOF is reported as the exit timeout", async () => {
-	const proc = Bun.spawn(
-		["sh", "-c", "echo diagnostic >&2; exec 2>&-; sleep 5"],
-		{ stdout: "ignore", stderr: "pipe" },
-	);
+	const proc = shellChild("echo diagnostic >&2; exec 2>&-; sleep 5");
 	await expect(
 		waitForExitAndDrain(proc, proc.stderr, "live fixture", 400),
 	).rejects.toThrow(
@@ -107,16 +97,8 @@ test("a live child after stderr EOF is reported as the exit timeout", async () =
 });
 
 test("a child killed by a signal keeps the signal and diagnostic", async () => {
-	const proc = child(`
-console.error("diagnostic");
-const { spawn } = require("node:child_process");
-spawn(process.execPath, ["-e", "setTimeout(() => {}, 1500)"], {
-  stdio: ["ignore", "ignore", "inherit"],
-});
-setInterval(() => {}, 1000);
-`);
-	await new Promise((resolve) => setTimeout(resolve, 100));
-	proc.kill("SIGTERM");
+	const proc = shellChild("echo diagnostic >&2; sleep 2 & kill -TERM $$");
+	await proc.exited;
 	await expect(
 		waitForExitAndDrain(proc, proc.stderr, "signalled fixture", 400),
 	).rejects.toThrow(

@@ -54,6 +54,16 @@ async function fixtureEnv(
 		mkdir(cwd, { recursive: true }),
 	]);
 	await symlink(bin, join(binDir, "opencode"));
+	// On POSIX the V1 SDK stops its own child. Archon's optional lsof/fuser
+	// fallback can select the connected client and SIGKILL the baseline itself.
+	// Give the parity turns their CLI and file tools without host process lookup.
+	const isolateV1 = version === 1 && process.platform !== "win32";
+	if (isolateV1) {
+		for (const name of ["git", "rg", "sh"]) {
+			const path = Bun.which(name);
+			if (path) await symlink(path, join(binDir, name));
+		}
+	}
 	const cost = { input: 1, output: 2 };
 	const model = { [nativeModel]: { name: "Parity model", cost } };
 	const config =
@@ -96,7 +106,7 @@ async function fixtureEnv(
 	await writeFile(join(cfg, "opencode.json"), JSON.stringify(config));
 	const env: Record<string, string> = {
 		HOME: root,
-		PATH: [binDir, process.env.PATH].join(delimiter),
+		PATH: isolateV1 ? binDir : [binDir, process.env.PATH].join(delimiter),
 		TMPDIR: tmpdir(),
 		LANG: "en_US.UTF-8",
 		XDG_CONFIG_HOME: join(root, "config"),
@@ -144,7 +154,7 @@ async function runQuery(
 			);
 			if (child.exitCode !== 0)
 				throw new Error(
-					`Bundled V1 fixture exited ${child.exitCode} ${stderr}`,
+					`Bundled V1 fixture exited ${child.exitCode ?? child.signalCode}: ${stderr}`,
 				);
 			return JSON.parse(await readFile(result, "utf8"));
 		} catch (cause) {
@@ -229,7 +239,7 @@ const resultOf = (chunks: MessageChunk[]) => {
 };
 
 // Build with `bun run build`, then run:
-// ARCHON_BASELINE_ROOT=<Archon-0.17.1-checkout> OPENCODE_V1_BIN=<1.19.6-opencode> OPENCODE_V2_BIN=<2.4.3-opencode> bun test integration/parity.test.ts
+// ARCHON_BASELINE_ROOT=<Archon-0.17.1-checkout> OPENCODE_V1_BIN=<1.19.6-opencode> OPENCODE_V2_BIN=<2.4.3-or-2.5.1-opencode> bun test integration/parity.test.ts
 // The checkout needs its locked Bun dependencies. OPENCODE_PLUGIN_BIN can override the host's compiled dist asset.
 test.skipIf(!baseline || !v1 || !v2)(
 	"bundled V1 and executable V2 run equivalent read, resume and schema turns",
@@ -330,11 +340,19 @@ test.skipIf(!baseline || !v1 || !v2)(
 					version,
 					`${backend.url.origin}/v1`,
 				);
+				if (version === 1 && process.platform !== "win32") {
+					for (const tool of ["lsof", "fuser"]) {
+						expect(Bun.which(tool, { PATH: env.PATH })).toBeNull();
+					}
+				}
 				const cli = Bun.spawnSync([binary, "--version"], { env, cwd });
 				expect(cli.exitCode).toBe(0);
-				expect(cli.stdout.toString().trim()).toBe(
-					version === 1 ? "1.19.6" : "opencode v2.4.3",
-				);
+				const reportedVersion = cli.stdout.toString().trim();
+				if (version === 1) expect(reportedVersion).toBe("1.19.6");
+				else
+					expect(["opencode v2.4.3", "opencode v2.5.1"]).toContain(
+						reportedVersion,
+					);
 				await writeFile(join(cwd, "fixture.txt"), receipt);
 				const opts: SendQueryOptions = {
 					model: `fixture/${nativeModel}`,
@@ -410,15 +428,17 @@ test.skipIf(!baseline || !v1 || !v2)(
 				const recalls = resumed
 					.filter((chunk) => chunk.type === "agent_message_chunk")
 					.map((chunk) => chunk.text);
-				// The bundled adapter consumes text parts from both roles and drains its user part at idle.
-				expect(answers).toEqual(
-					version === 1 ? [receipt, readPrompt] : [receipt],
-				);
-				expect(recalls).toEqual(
-					version === 1
-						? ["history verified", resumePrompt]
-						: ["history verified"],
-				);
+				// V1 can drain a user text part at idle if its event reached the subscription.
+				if (version === 1) {
+					expect([[receipt], [receipt, readPrompt]]).toContainEqual(answers);
+					expect([
+						["history verified"],
+						["history verified", resumePrompt],
+					]).toContainEqual(recalls);
+				} else {
+					expect(answers).toEqual([receipt]);
+					expect(recalls).toEqual(["history verified"]);
+				}
 				runs.push({
 					tool: tool?.name,
 					status: done?.status,

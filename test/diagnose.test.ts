@@ -44,7 +44,7 @@ async function diagnoseReal(script: string, mode: number) {
 }
 
 test("accepts every supported 2.x OpenCode version", async () => {
-	for (const version of ["2.4.3", "2.4.4", "2.4.5"]) {
+	for (const version of ["2.4.3", "2.4.4", "2.4.5", "2.5.1"]) {
 		const { checks } = await diagnoseWith(`opencode v${version}\n`);
 		expect(checks[0]).toMatchObject({
 			id: "opencode-runtime",
