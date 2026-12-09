@@ -7,9 +7,11 @@ Run Archon workflows with OpenCode V2 and the models configured in your OpenCode
 - Archon 0.17.1 or newer (protocol 4).
 - Bun (developed and verified with 1.3.14; `install:local` compiles the provider binary for your host and Archon's installer verifies its checksum and descriptor before writing the install receipt).
 - An OpenCode V2 executable on the Archon host's `PATH`. The plugin is built against the `@opencode/client` 2.3.2 package and supports OpenCode 2.4.3 or newer within the 2.x series. No model API keys are configured here; credentials and provider settings come from your OpenCode installation.
-- For the V1-differential and installed-workflow integration tests only: a checkout of the private Archon monorepo (its CLI dependencies installed) and an OpenCode V1.19.6 executable.
+- The installed-workflow test also needs an Archon 0.17.1 checkout with its CLI dependencies installed. The V1/V2 parity test uses that checkout and an OpenCode 1.19.6 executable.
 
-Where it has been tested:
+The integration suite exercises OpenCode **2.4.3** and **2.5.1** on **macOS arm64** and **Linux x86_64** against a local OpenAI-compatible endpoint.
+
+Earlier tests also exercised two live model routes.
 
 | Host | OpenCode CLIs | Model and route |
 | --- | --- | --- |
@@ -84,18 +86,19 @@ The integration tests start a compiled plugin and real OpenCode processes agains
 
 `secret-scan` suppresses trufflehog's raw report by default because verified findings can contain live credentials; set `SECRET_SCAN_VERBOSE=1` when you need the full local output.
 
-To include the V1-differential and installed-workflow tests, supply the private Archon checkout (at the pinned commit `fdc50f6b22095cf4234b51474e55661910cfc1e4`), and an OpenCode V1.19.6 executable (for example from the `sst/opencode` GitHub releases):
+For the full suite, check out Archon at `fdc50f6b22095cf4234b51474e55661910cfc1e4` and install its CLI dependencies. Use the OpenCode 1.19.6 binary for the bundled adapter and select either 2.4.3 or 2.5.1 for the plugin. [Archon baseline](https://github.com/coleam00/Archon/tree/fdc50f6b22095cf4234b51474e55661910cfc1e4) · [OpenCode releases](https://github.com/anomalyco/opencode/releases)
 
 ```sh
+bun install --cwd /path/to/Archon --frozen-lockfile --filter @archon/cli --ignore-scripts
 ARCHON_BASELINE_ROOT=/path/to/Archon \
-OPENCODE_V1_BIN=/path/to/v1/opencode \
-OPENCODE_V2_BIN=/path/to/v2/opencode \
+OPENCODE_V1_BIN=/path/to/1.19.6/opencode \
+OPENCODE_V2_BIN=/path/to/2.5.1/opencode \
 bun run test:integration
 ```
 
 The differential compares against Archon's bundled V1 adapter across a tool turn, cross-process resume, structured submission, model selection, system instructions, usage and stop reason. It also checks two deliberate corrections: the bundled adapter echoes the user prompt as assistant text and omits the structured answer stored by V1, while this plugin returns the assistant's own text and the validated structured answer. The approved parity scope is recorded in the [parity design](docs/superpowers/specs/2026-11-29-opencode-provider-design.md).
 
-Pushes to `main` and pull requests run CI via [`.github/workflows/ci.yml`](.github/workflows/ci.yml): a `checks` job (typecheck, lint and the `test/` unit suite on pinned Bun 1.3.14), an `integration` job that runs the compiled provider against checksum-pinned OpenCode 2.4.3 and a loopback model, and a `secret-scan` job that runs `scripts/secret-scan.sh` against the full git history with checksum-pinned gitleaks and trufflehog downloads (trufflehog gates on verified findings).
+On pushes to `main` and pull requests, CI runs the full integration suite with OpenCode 2.4.3 and 2.5.1 on both macOS arm64 and Linux x86_64. Each job verifies the release archive checksums and CLI versions, installs the compiled provider through Archon, and compares it with the bundled V1 adapter. CI also runs typecheck, lint and unit tests on Bun 1.3.14, and scans the full git history with checksum-pinned gitleaks and trufflehog (verified findings). [CI workflow](.github/workflows/ci.yml)
 
 The vendored provider contract comes directly from the pinned Archon tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
 

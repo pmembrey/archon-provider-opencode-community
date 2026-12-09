@@ -50,28 +50,27 @@ test("a schema using a string format reaches the endpoint and validates", async 
 	);
 }, 30000);
 
-test("submissions that violate a string format fail the turn instead of passing through", async () => {
-	// Values a model plausibly produces that the strict formats forbid: RFC 3339 §5.6
-	// requires the colon in an offset, and JSON Schema 2020-12 §7.3.5 defines `uuid` as
-	// a bare UUID rather than a URN.
-	const cases = [
-		["a date-only value", schema, { at: "2026-12-01" }],
-		["an offset without minutes", schema, { at: "2026-12-01T15:00:00+08" }],
-		["a compact offset", schema, { at: "2026-12-01T15:00:00+0800" }],
-		["an hour of 24", schema, { at: "2026-12-01T24:00:00Z" }],
-		["a leap second off UTC", schema, { at: "1990-12-31T23:59:60-08:00" }],
-		[
-			"a leap second on a day without one",
-			schema,
-			{ at: "2024-02-15T23:59:60Z" },
-		],
-		[
-			"a UUID URN",
-			uuidSchema,
-			{ id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000" },
-		],
-	] as const;
-	for (const [label, outputSchema, input] of cases) {
+// RFC 3339 §5.6 requires the colon in an offset. JSON Schema 2020-12 §7.3.5
+// defines `uuid` as a bare UUID.
+const invalidFormats = [
+	["a date-only value", schema, { at: "2026-12-01" }],
+	["an offset without minutes", schema, { at: "2026-12-01T15:00:00+08" }],
+	["a compact offset", schema, { at: "2026-12-01T15:00:00+0800" }],
+	["an hour of 24", schema, { at: "2026-12-01T24:00:00Z" }],
+	["a leap second off UTC", schema, { at: "1990-12-31T23:59:60-08:00" }],
+	[
+		"a leap second on a day without one",
+		schema,
+		{ at: "2024-02-15T23:59:60Z" },
+	],
+	[
+		"a UUID URN",
+		uuidSchema,
+		{ id: "urn:uuid:123e4567-e89b-12d3-a456-426614174000" },
+	],
+] as const;
+for (const [label, outputSchema, input] of invalidFormats) {
+	test(`a structured submission rejects ${label}`, async () => {
 		await withFixture(
 			(req) =>
 				req.messages.some((m) => m.role === "tool")
@@ -86,18 +85,16 @@ test("submissions that violate a string format fail the turn instead of passing 
 					}),
 				);
 				const result = chunks.at(-2);
-				expect({ label, result }).toMatchObject({
-					result: {
-						type: "result",
-						isError: true,
-						failure: { class: "schema_unmet" },
-					},
+				expect(result).toMatchObject({
+					type: "result",
+					isError: true,
+					failure: { class: "schema_unmet" },
 				});
 				expect(result).not.toHaveProperty("structuredOutput");
 			},
 		);
-	}
-}, 30000);
+	}, 30000);
+}
 
 test("an unsupported bound keyword fails the turn before inference", async () => {
 	let requests = 0;

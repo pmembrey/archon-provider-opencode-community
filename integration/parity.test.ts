@@ -229,7 +229,7 @@ const resultOf = (chunks: MessageChunk[]) => {
 };
 
 // Build with `bun run build`, then run:
-// ARCHON_BASELINE_ROOT=<Archon-0.17.1-checkout> OPENCODE_V1_BIN=<1.19.6-opencode> OPENCODE_V2_BIN=<2.4.3-opencode> bun test integration/parity.test.ts
+// ARCHON_BASELINE_ROOT=<Archon-0.17.1-checkout> OPENCODE_V1_BIN=<1.19.6-opencode> OPENCODE_V2_BIN=<2.4.3-or-2.5.1-opencode> bun test integration/parity.test.ts
 // The checkout needs its locked Bun dependencies. OPENCODE_PLUGIN_BIN can override the host's compiled dist asset.
 test.skipIf(!baseline || !v1 || !v2)(
 	"bundled V1 and executable V2 run equivalent read, resume and schema turns",
@@ -332,9 +332,12 @@ test.skipIf(!baseline || !v1 || !v2)(
 				);
 				const cli = Bun.spawnSync([binary, "--version"], { env, cwd });
 				expect(cli.exitCode).toBe(0);
-				expect(cli.stdout.toString().trim()).toBe(
-					version === 1 ? "1.19.6" : "opencode v2.4.3",
-				);
+				const reportedVersion = cli.stdout.toString().trim();
+				if (version === 1) expect(reportedVersion).toBe("1.19.6");
+				else
+					expect(["opencode v2.4.3", "opencode v2.5.1"]).toContain(
+						reportedVersion,
+					);
 				await writeFile(join(cwd, "fixture.txt"), receipt);
 				const opts: SendQueryOptions = {
 					model: `fixture/${nativeModel}`,
