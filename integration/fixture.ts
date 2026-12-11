@@ -98,16 +98,20 @@ export interface RequestMeta {
 	bodyLength: number;
 }
 
-export async function withFixture(
+export async function withFixture<RequestBody = CompletionRequest>(
 	handler: (
-		req: CompletionRequest,
+		req: RequestBody,
 		signal: AbortSignal,
 		meta: RequestMeta,
 	) => Response | Promise<Response>,
 	body: (fixture: Fixture) => Promise<void>,
 	extraConfig: Record<string, unknown> = {},
 	extraEnv: Record<string, string> = {},
-	providerSettings: Record<string, unknown> = {},
+	provider: {
+		package?: string;
+		path?: string;
+		settings?: Record<string, unknown>;
+	} = {},
 ) {
 	const cli = process.env.OPENCODE_V2_BIN || Bun.which("opencode");
 	if (!cli)
@@ -139,7 +143,10 @@ export async function withFixture(
 			// Allow the cancellation fixture to hold a request until the client aborts it.
 			idleTimeout: 30,
 			async fetch(req) {
-				if (new URL(req.url).pathname !== "/v1/chat/completions")
+				if (
+					new URL(req.url).pathname !==
+					(provider.path ?? "/v1/chat/completions")
+				)
 					return new Response(null, { status: 404 });
 				try {
 					const encoding = req.headers.get("content-encoding");
@@ -250,10 +257,11 @@ export async function withFixture(
 					fixture: {
 						name: "Fixture",
 						env: ["FIXTURE_MODEL_KEY"],
-						package: "@opencode/ai/providers/openai-compatible",
+						package:
+							provider.package ?? "@opencode/ai/providers/openai-compatible",
 						settings: {
 							baseURL: `${server.url.origin}/v1`,
-							...providerSettings,
+							...provider.settings,
 						},
 						models: {
 							"org/model": { name: "Fixture model" },

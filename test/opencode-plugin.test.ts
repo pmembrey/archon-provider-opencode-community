@@ -50,6 +50,74 @@ test("missing result tool or an unknown structured transport fails closed", () =
 	}
 });
 
+test("Interactions requires a function call within the driver's allowed tools", () => {
+	const url = "https://proxy.example/v1beta/interactions/?alt=sse";
+	const tools = [{ type: "function", name, parameters: schema }];
+	const body = { input: [], tools };
+	expect(requireResultTool(body, name, url)).toEqual({
+		...body,
+		generation_config: { tool_choice: "any" },
+	});
+	for (const mode of ["any", "auto", "validated"]) {
+		const config = { temperature: 0, tool_choice: mode };
+		expect(
+			requireResultTool({ ...body, generation_config: config }, name, url),
+		).toEqual({
+			...body,
+			generation_config: { ...config, tool_choice: "any" },
+		});
+		const allowed = { mode, tools: ["read"] };
+		expect(
+			requireResultTool(
+				{
+					...body,
+					generation_config: { tool_choice: { allowed_tools: allowed } },
+				},
+				name,
+				url,
+			),
+		).toEqual({
+			...body,
+			generation_config: {
+				tool_choice: { allowed_tools: { ...allowed, mode: "any" } },
+			},
+		});
+	}
+	for (const choice of [
+		"none",
+		{ allowed_tools: { mode: "none", tools: ["read"] } },
+	]) {
+		const disabled = { input: [], generation_config: { tool_choice: choice } };
+		expect(requireResultTool(disabled, name, url)).toBe(disabled);
+	}
+});
+
+test("Interactions refuses malformed constraints and a missing result declaration", () => {
+	const url = "https://proxy.example/v1beta/interactions";
+	const tools = [{ type: "function", name, parameters: schema }];
+	for (const body of [
+		{ tools, generation_config: null },
+		{ tools, generation_config: { tool_choice: false } },
+		{ tools, generation_config: { tool_choice: {} } },
+		{
+			tools,
+			generation_config: {
+				tool_choice: { allowed_tools: { mode: "sometimes", tools: [name] } },
+			},
+		},
+		{
+			tools,
+			generation_config: {
+				tool_choice: { allowed_tools: { mode: "any", tools: [false] } },
+			},
+		},
+		{ tools: [{ type: "function", name: "read", parameters: schema }] },
+		{ tools: [{ type: "function", name, parameters: false }] },
+		{ tools: [{ name, input_schema: schema }] },
+	])
+		expect(() => requireResultTool(body, name, url)).toThrow();
+});
+
 test("a final text-only step retains the native agent's step limit", () => {
 	const body = {
 		tools: [{ type: "function", function: { name, parameters: schema } }],
@@ -82,6 +150,7 @@ test("OpenAI carries strict schema validation on the result function while ordin
 			input: [],
 		},
 		name,
+		"https://proxy.example/v1/responses",
 	);
 	expect(responses.tools).toEqual([
 		{ type: "function", name, parameters: schema, strict: true },
