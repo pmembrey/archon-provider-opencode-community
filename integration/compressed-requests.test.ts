@@ -84,6 +84,6 @@ test("a compressed model request still enforces structured output", async () => 
 		},
 		{},
 		{},
-		{ encoding: "gzip" },
+		{ settings: { encoding: "gzip" } },
 	);
 }, 30000);

@@ -33,9 +33,61 @@ function record(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isResultFunction(tool: unknown, name: string) {
+	return (
+		record(tool) &&
+		tool.type === "function" &&
+		tool.name === name &&
+		record(tool.parameters)
+	);
+}
+
+// Gemini Interactions and OpenAI Responses use the same flat function declarations.
+// Only Responses supports strict. https://ai.google.dev/api/interactions
+function requireInteractionResultTool(
+	body: Record<string, unknown>,
+	name: string,
+) {
+	const { generation_config: config = {} } = body;
+	if (!record(config))
+		throw new Error("Invalid Interactions generation_config");
+	const choice = config.tool_choice;
+	let mode = choice;
+	let required: unknown = "any";
+	if (record(choice)) {
+		const allowed = choice.allowed_tools;
+		if (
+			!record(allowed) ||
+			!Array.isArray(allowed.tools) ||
+			!allowed.tools.every((tool) => typeof tool === "string")
+		)
+			throw new Error("Invalid Interactions allowed_tools");
+		mode = allowed.mode;
+		required = { ...choice, allowed_tools: { ...allowed, mode: "any" } };
+	}
+	if (mode === "none") return body;
+	if (
+		mode !== undefined &&
+		mode !== "auto" &&
+		mode !== "any" &&
+		mode !== "validated"
+	)
+		throw new Error("Invalid Interactions tool_choice mode");
+	if (
+		!Array.isArray(body.tools) ||
+		!body.tools.some((tool) => isResultFunction(tool, name))
+	)
+		throw new Error(
+			"OpenCode did not encode the Archon result tool on the Interactions transport",
+		);
+	return { ...body, generation_config: { ...config, tool_choice: required } };
+}
+
 // V2 exposes tool definitions in session.context, but only exposes tool choice after
 // the driver encodes its request. Inspect the declared tool, independent of backend ID.
-export function requireResultTool(body: unknown, name: string) {
+export function requireResultTool(body: unknown, name: string, url?: string) {
+	if (record(body) && url && /\/interactions\/?$/.test(new URL(url).pathname))
+		return requireInteractionResultTool(body, name);
 	if (record(body) && Array.isArray(body.tools)) {
 		const nativeChoice = body.tool_choice;
 		const geminiConfig =
@@ -66,11 +118,7 @@ export function requireResultTool(body: unknown, name: string) {
 					tool_choice: openAIChoice,
 				};
 			}
-			if (
-				tool.type === "function" &&
-				tool.name === name &&
-				record(tool.parameters)
-			) {
+			if (isResultFunction(tool, name)) {
 				return {
 					...body,
 					tools: body.tools.map((t) =>
@@ -391,8 +439,8 @@ export default {
 			}
 		})();
 		if (schema) {
-			const constrain = (state: TurnState, body: unknown) => {
-				const constrained = requireResultTool(body, settings.tool);
+			const constrain = (state: TurnState, body: unknown, url?: string) => {
+				const constrained = requireResultTool(body, settings.tool, url);
 				// A native no-tools step leaves the request unchanged and cannot submit.
 				state.transport = constrained === body ? "unsupported" : "enforced";
 				return constrained;
@@ -406,6 +454,7 @@ export default {
 					const body = constrain(
 						state,
 						await readJsonRequestBody(original, encoding),
+						original.url,
 					);
 					const rewritten = await encodeRequestBody(body, encoding);
 					const headers = new Headers(original.headers);
