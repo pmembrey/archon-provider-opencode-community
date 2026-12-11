@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import manifest from "../archon-plugin.json";
 import { providerAssetName } from "../scripts/release";
 
-const archon = process.env.ARCHON_BASELINE_ROOT;
+const archon = process.env.ARCHON_HOST_ROOT;
 
 test.skipIf(!archon)(
 	"build filenames match the Archon release installer for every target",

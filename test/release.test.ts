@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import manifest from "../archon-plugin.json";
 import { assertSupportedArchon, checksumForAsset } from "../scripts/release";
 
 test("local checksum lookup accepts SHA-256 text and binary entries", () => {
@@ -19,11 +20,17 @@ test("local checksum lookup accepts SHA-256 text and binary entries", () => {
 });
 
 test("the local installer rejects a checkout outside the provider compatibility range", () => {
-	assertSupportedArchon("0.17.1", ">=0.17.1");
-	assertSupportedArchon("0.18.0", ">=0.17.1");
-	assertSupportedArchon("1.0.0", ">=0.17.1");
-	for (const version of ["0.17.0", "0.16.9", "1.0.0-beta.1"]) {
-		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
+	const range = manifest.compatibility.archon;
+	assertSupportedArchon("0.19.0", range);
+	assertSupportedArchon("0.19.1", range);
+	for (const version of [
+		"0.17.1",
+		"0.18.0",
+		"0.19.0-beta.1",
+		"0.20.0",
+		"1.0.0",
+	]) {
+		expect(() => assertSupportedArchon(version, range)).toThrow(
 			"compatibility range",
 		);
 	}
@@ -34,13 +41,11 @@ test("the local installer rejects a checkout outside the provider compatibility 
 		"0.18",
 		" 0.18.0 ",
 	]) {
-		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
+		expect(() => assertSupportedArchon(version, range)).toThrow(
 			"not a valid semantic version",
 		);
 	}
 	for (const version of ["", "   ", undefined]) {
-		expect(() => assertSupportedArchon(version, ">=0.17.1")).toThrow(
-			"no version",
-		);
+		expect(() => assertSupportedArchon(version, range)).toThrow("no version");
 	}
 });

@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import { answer, callTool, withFixture } from "./fixture";
 
 const exec = promisify(execFile);
-const archon = process.env.ARCHON_BASELINE_ROOT;
+const archon = process.env.ARCHON_HOST_ROOT;
 test.skipIf(!archon)(
 	"a locally installed provider runs a workflow through Archon's CLI",
 	async () => {

@@ -4,5 +4,5 @@
 	"name": "opencode-community",
 	"description": "Run Archon workflows with OpenCode V2 and your configured models",
 	"executable": "archon-provider-opencode-community",
-	"compatibility": { "archon": ">=0.17.1" }
+	"compatibility": { "archon": ">=0.19.0 <0.20.0" }
 }

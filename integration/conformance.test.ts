@@ -8,9 +8,11 @@ import {
 import { STRUCTURED_TOOL } from "../src/constants";
 import { answer, callTool, withFixture } from "./fixture";
 
-test("the compiled binary conforms to protocol 4 and lists configured models", async () => {
+test("the compiled binary conforms to protocol 6 and lists configured models", async () => {
+	let completions = 0;
 	await withFixture(
 		(req) => {
+			completions++;
 			const task = JSON.stringify(
 				req.messages.filter((m) => m.role === "user"),
 			);
@@ -35,7 +37,7 @@ test("the compiled binary conforms to protocol 4 and lists configured models", a
 		async (f) => {
 			const { client } = await f.connect();
 			const { signal } = new AbortController();
-			expect(client.descriptor.protocol).toBe(4);
+			expect(client.descriptor.protocol).toBe(6);
 			expect((await client.diagnose({ signal })).checks[0].status).toBe("ok");
 			expect(
 				(await client.listModels({ signal })).models.map((m) => m.id),
@@ -54,6 +56,23 @@ test("the compiled binary conforms to protocol 4 and lists configured models", a
 					},
 				]),
 			).toEqual([]);
+			const key = crypto.randomUUID();
+			const rejected = await Array.fromAsync(
+				client.sendQuery("credential-bound turn", f.cwd, undefined, {
+					model: "fixture/org/model",
+					userCredentials: [{ kind: "api_key", vendor: "fixture", key }],
+				}),
+			);
+			expect(rejected).toMatchObject([
+				{
+					type: "result",
+					isError: true,
+					failure: { evidence: expect.stringContaining("native credentials") },
+				},
+				{ type: "settled" },
+			]);
+			expect(JSON.stringify(rejected)).not.toContain(key);
+			expect(completions).toBe(0);
 			const turn = (prompt: string) =>
 				client.sendQuery(prompt, f.cwd, undefined, {
 					model: "fixture/org/model",

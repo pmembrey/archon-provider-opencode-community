@@ -1,5 +1,4 @@
-// Archon 0.17.1 fetches release binaries anonymously. Use its own installer
-// directly for a build from a private checkout.
+// Install a local build through the target Archon checkout's own installer.
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";

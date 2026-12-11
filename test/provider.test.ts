@@ -26,7 +26,7 @@ const collect = async (
 test("manifest and wire descriptor agree on the provider ID and protocol", () => {
 	expect(descriptor.id).toBe(manifest.name);
 	expect(manifest.executable).toBe(`archon-provider-${descriptor.id}`);
-	expect(descriptor.protocol).toBe(4);
+	expect(descriptor.protocol).toBe(6);
 	expect(descriptor.capabilities.toolRestrictions).toBe(false);
 });
 
@@ -59,6 +59,13 @@ test("invalid model and unsupported capabilities fail before dispatch", async ()
 	};
 	for (const options of [
 		{},
+		{
+			model: "foo/bar",
+			userCredentials: [
+				{ kind: "api_key" as const, vendor: "fixture", key: "fixture-only" },
+			],
+		},
+		{ model: "foo/bar", userCredentialEnvKeys: ["FIXTURE_KEY"] },
 		{ model: "/model" },
 		{ model: "provider/ " },
 		{ model: "missing-backend" },

@@ -4,10 +4,10 @@ Run Archon workflows with OpenCode V2 and the models configured in your OpenCode
 
 ## Requirements
 
-- Archon 0.17.1 or newer (protocol 4).
+- Archon 0.19.x (provider protocol 6). The last provider release for protocol 4 is [v0.2.2](https://github.com/pmembrey/archon-provider-opencode-community/releases/tag/v0.2.2).
 - Bun (developed and verified with 1.3.14; `install:local` compiles the provider binary for your host and Archon's installer verifies its checksum and descriptor before writing the install receipt).
 - An OpenCode V2 executable on the Archon host's `PATH`. The plugin is built against the `@opencode/client` 2.3.2 package and supports OpenCode 2.4.3 or newer within the 2.x series. No model API keys are configured here; credentials and provider settings come from your OpenCode installation.
-- The installed-workflow test also needs an Archon 0.17.1 checkout with its CLI dependencies installed. The V1/V2 parity test uses that checkout and an OpenCode 1.19.6 executable.
+- The installed-workflow test uses an Archon v0.19.0 checkout with its CLI dependencies installed. The V1/V2 parity test uses a separate checkout of the historical bundled adapter and an OpenCode 1.19.6 executable.
 
 The integration suite exercises OpenCode **2.4.3** and **2.5.1** on **macOS arm64** and **Linux x86_64** against a local OpenAI-compatible endpoint.
 
@@ -50,7 +50,7 @@ nodes:
 
 The `model` line above is one author's local inference box. Replace `backend/model` with a reference your own OpenCode resolves.
 
-To switch an existing workflow, change its `provider` from `opencode` to `opencode-community`. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process.
+Archon v0.19 removed its bundled OpenCode adapter. To migrate a workflow that used it, change `provider: opencode` to `provider: opencode-community`. Workflows already using `opencode-community` keep that ID. The plugin uses OpenCode's native authentication, project directory, guidance, permissions and session history. A single-agent turn can resume in another plugin process.
 
 Named agents can select their own model, instructions, tools and skills. A multi-agent node runs its agents concurrently, reports their answers in declaration order, and returns structured answers under each agent's key. If an agent fails, the node cancels its siblings and reports the usage measured across the group. Tool calls keep any terminal status OpenCode reported; calls still open at cancellation are marked cancelled.
 
@@ -86,11 +86,13 @@ The integration tests start a compiled plugin and real OpenCode processes agains
 
 `secret-scan` suppresses trufflehog's raw report by default because verified findings can contain live credentials; set `SECRET_SCAN_VERBOSE=1` when you need the full local output.
 
-For the full suite, check out Archon at `fdc50f6b22095cf4234b51474e55661910cfc1e4` and install its CLI dependencies. Use the OpenCode 1.19.6 binary for the bundled adapter and select either 2.4.3 or 2.5.1 for the plugin. [Archon baseline](https://github.com/coleam00/Archon/tree/fdc50f6b22095cf4234b51474e55661910cfc1e4) · [OpenCode releases](https://github.com/anomalyco/opencode/releases)
+For the full suite, check out [Archon v0.19.0](https://github.com/coleam00/Archon/tree/f94d0e8e400abdd44dd9cbfdc1fe65e7faf582fc) as the host and `fdc50f6b22095cf4234b51474e55661910cfc1e4` in a second directory for parity. Use the OpenCode 1.19.6 binary for the bundled adapter and select either 2.4.3 or 2.5.1 for the plugin. [Archon baseline](https://github.com/coleam00/Archon/tree/fdc50f6b22095cf4234b51474e55661910cfc1e4) · [OpenCode releases](https://github.com/anomalyco/opencode/releases)
 
 ```sh
-bun install --cwd /path/to/Archon --frozen-lockfile --filter @archon/cli --ignore-scripts
-ARCHON_BASELINE_ROOT=/path/to/Archon \
+bun install --cwd /path/to/Archon-0.19.0 --frozen-lockfile --filter @archon/cli --ignore-scripts
+bun install --cwd /path/to/Archon-parity-baseline --frozen-lockfile --filter @archon/cli --ignore-scripts
+ARCHON_HOST_ROOT=/path/to/Archon-0.19.0 \
+ARCHON_BASELINE_ROOT=/path/to/Archon-parity-baseline \
 OPENCODE_V1_BIN=/path/to/1.19.6/opencode \
 OPENCODE_V2_BIN=/path/to/2.5.1/opencode \
 bun run test:integration
@@ -102,7 +104,7 @@ The differential compares against Archon's bundled V1 adapter across a tool turn
 
 On pushes to `main` and pull requests, CI runs the full integration suite with OpenCode 2.4.3 and 2.5.1 on both macOS arm64 and Linux x86_64. Each job verifies the release archive checksums and CLI versions, installs the compiled provider through Archon, and compares it with the bundled V1 adapter. CI also runs typecheck, lint and unit tests on Bun 1.3.14, and scans the full git history with checksum-pinned gitleaks and trufflehog (verified findings). [CI workflow](.github/workflows/ci.yml)
 
-The vendored provider contract comes directly from the pinned Archon tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
+The vendored provider contract comes directly from the pinned Archon v0.19.0 host tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
 
 ## License
 
