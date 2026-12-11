@@ -1,6 +1,6 @@
 {
 	"name": "archon-provider-opencode-community",
-	"version": "0.2.2",
+	"version": "0.3.0",
 	"type": "module",
 	"license": "MIT",
 	"private": true,
@@ -16,7 +16,7 @@
 		"typecheck": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@archon/provider-contract": "file:vendor/archon-provider-contract-0.17.1.tgz",
+		"@archon/provider-contract": "file:vendor/archon-provider-contract-0.19.0.tgz",
 		"@opencode/client": "2.3.2",
 		"ajv": "8.20.0",
 		"ajv-formats": "3.0.1"

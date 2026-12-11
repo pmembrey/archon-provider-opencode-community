@@ -192,6 +192,13 @@ export function createProvider(
 				signal?.throwIfAborted();
 				if (options.execContext?.kind === "container")
 					throw Error("OpenCode requires host execution.");
+				if (
+					options.userCredentials?.length ||
+					options.userCredentialEnvKeys?.length
+				)
+					throw Error(
+						"This provider uses OpenCode's native credentials. Remove the Archon user credential binding.",
+					);
 				const node = options.nodeConfig;
 				if (node?.mcp || node?.skills?.length || node?.plugins?.length)
 					throw Error(

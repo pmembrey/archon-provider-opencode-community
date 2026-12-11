@@ -239,7 +239,7 @@ test(
 				const chunks = await Array.fromAsync(
 					client.sendQuery("Review the working tree", fixture.cwd, undefined, {
 						model,
-						systemPrompt: policy,
+						systemPrompt: [policy, "second instruction"],
 						nodeConfig: {
 							agents: {
 								review: {
@@ -265,6 +265,7 @@ test(
 				);
 				expect(system).toContain(role);
 				expect(system).toContain(policy);
+				expect(system).toContain("second instruction");
 				const names = req.tools?.map((t) => t.function.name);
 				expect(names).toContain("read");
 				expect(names).not.toContain("shell");

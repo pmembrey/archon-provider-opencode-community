@@ -61,6 +61,13 @@ jobs:
       OPENCODE_V1_SHA256: ${{ matrix.v1_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check out the Archon 0.19.0 host
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: coleam00/Archon
+          ref: f94d0e8e400abdd44dd9cbfdc1fe65e7faf582fc
+          path: .archon-host
+          persist-credentials: false
       - name: Check out the Archon 0.17.1 parity baseline
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -101,12 +108,16 @@ jobs:
       - name: Install ripgrep for OpenCode on macOS
         if: runner.os == 'macOS'
         run: command -v rg || brew install ripgrep
+      - name: Install the Archon host CLI dependencies
+        working-directory: .archon-host
+        run: bun install --frozen-lockfile --filter @archon/cli --ignore-scripts
       - name: Install the Archon CLI baseline dependencies
         working-directory: .archon-baseline
         run: bun install --frozen-lockfile --filter @archon/cli --ignore-scripts
       - run: bun install --frozen-lockfile
       - run: bun run test:integration:ci
         env:
+          ARCHON_HOST_ROOT: ${{ github.workspace }}/.archon-host
           ARCHON_BASELINE_ROOT: ${{ github.workspace }}/.archon-baseline
 
   secret-scan:

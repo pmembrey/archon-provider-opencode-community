@@ -3,9 +3,10 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-	AgentDefinition,
-	SendQueryOptions,
+import {
+	type AgentDefinition,
+	type SendQueryOptions,
+	systemPromptText,
 } from "@archon/provider-contract";
 import type { OpenCodeClient } from "@opencode/client";
 import { STRUCTURED_TOOL } from "./constants";
@@ -229,17 +230,15 @@ export async function prepareConfig(
 				"An OpenCode tool permission cannot contain config substitutions",
 			);
 	}
-	const selectedSystem =
-		options.systemPrompt ??
-		options.nodeConfig?.systemPrompt ??
-		options.appendSystemPrompt;
+	const system =
+		options.systemPrompt === undefined
+			? options.appendSystemPrompt
+			: systemPromptText(options.systemPrompt);
 	const settings: TurnSettings = {
 		token,
 		tool: STRUCTURED_TOOL,
 		schema: options.outputFormat?.schema,
-		system: Array.isArray(selectedSystem)
-			? selectedSystem.join("\n")
-			: selectedSystem,
+		system,
 		...(agent && definition
 			? {
 					agent: {

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { access, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { SendQueryOptions } from "@archon/provider-contract";
 import { OpenCode } from "@opencode/client";
 import { prepareConfig } from "../src/config";
 
@@ -73,6 +74,29 @@ test("per-turn configuration preserves native settings, installs the scope polic
 		await prepared.cleanup();
 	}
 	await expect(access(plugin.package)).rejects.toThrow();
+});
+
+test("only request-level instructions select the protocol 6 system prompt", async () => {
+	const options = {
+		nodeConfig: { nodeId: "review", systemPrompt: "obsolete" },
+	};
+	for (const [request, expected] of [
+		[{}, undefined],
+		[{ appendSystemPrompt: "append" }, "append"],
+		[{ systemPrompt: ["a", "b"], appendSystemPrompt: "append" }, "a\n\nb"],
+	] satisfies [SendQueryOptions, string | undefined][]) {
+		const prepared = await prepareConfig({ ...options, ...request });
+		try {
+			const plugin = JSON.parse(
+				prepared.env.OPENCODE_CONFIG_CONTENT!,
+			).plugins.at(-1);
+			expect((await Bun.file(plugin.options.settings).json()).system).toBe(
+				expected,
+			);
+		} finally {
+			await prepared.cleanup();
+		}
+	}
 });
 
 test("ambiguous inherited overlay is rejected without replacing native settings", async () => {
