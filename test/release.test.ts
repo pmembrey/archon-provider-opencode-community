@@ -1,6 +1,56 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import manifest from "../archon-plugin.json";
 import { assertSupportedArchon, checksumForAsset } from "../scripts/release";
+
+test("release checksums cover exactly the build matrix and never overwrite a staged file", async () => {
+	const workflow = Bun.YAML.parse(
+		await Bun.file(
+			join(import.meta.dirname, "../.github/workflows/release.yml"),
+		).text(),
+	) as {
+		jobs: {
+			build: { strategy: { matrix: { include: { asset: string }[] } } };
+			publish: { steps: { name?: string; run: string }[] };
+		};
+	};
+	const assets = workflow.jobs.build.strategy.matrix.include
+		.map(({ asset }) => `${manifest.executable}-${asset}`)
+		.sort();
+	const script = workflow.jobs.publish.steps.find(
+		(step) => step.name === "Generate checksums",
+	)!.run;
+	for (const scenario of ["missing", "extra", "link", "checksums", "valid"]) {
+		const cwd = await mkdtemp(join(tmpdir(), "release-stage-"));
+		try {
+			for (const [index, asset] of assets.entries()) {
+				if (index === 0 && scenario === "missing") continue;
+				if (index === 0 && scenario === "link")
+					await symlink(assets[1], join(cwd, asset));
+				else await writeFile(join(cwd, asset), "binary");
+			}
+			if (scenario === "extra") await writeFile(join(cwd, ".extra"), "other");
+			if (scenario === "checksums")
+				await symlink(assets[0], join(cwd, "checksums.txt"));
+			// The stub records exactly which filenames the real workflow would hash.
+			const run = Bun.spawnSync(
+				["bash", "-c", `sha256sum() { printf '%s\\n' "$@"; }\n${script}`],
+				{ cwd },
+			);
+			expect(run.exitCode === 0).toBe(scenario === "valid");
+			if (scenario === "valid")
+				expect(run.stdout.toString().trim().split("\n").sort()).toEqual(assets);
+			else if (scenario === "checksums")
+				expect(await Bun.file(join(cwd, assets[0])).text()).toBe("binary");
+			else
+				expect(await Bun.file(join(cwd, "checksums.txt")).exists()).toBe(false);
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	}
+});
 
 test("local checksum lookup accepts SHA-256 text and binary entries", () => {
 	const digest = "a".repeat(64);

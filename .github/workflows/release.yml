@@ -121,11 +121,22 @@ jobs:
           merge-multiple: true
       - name: Generate checksums
         working-directory: release
+        shell: bash
         run: |
           set -eu
-          find . -maxdepth 1 -type f -name 'archon-provider-opencode-community-*' \
-            -print -quit | grep -q .
-          sha256sum archon-provider-opencode-community-* > checksums.txt
+          shopt -s dotglob nullglob
+          set -- *
+          # Keep the entire staged inventory in sync with the tested build matrix.
+          [ "$#" -eq 2 ] || exit 1
+          for binary do
+            case "$binary" in
+              archon-provider-opencode-community-darwin-arm64|archon-provider-opencode-community-linux-x64) ;;
+              *) exit 1 ;;
+            esac
+            [ -f "$binary" ] && [ ! -L "$binary" ] || exit 1
+          done
+          set -C
+          sha256sum "$@" > checksums.txt
           cat checksums.txt
       - name: Verify the tag still points at the build commit
         env:
