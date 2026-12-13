@@ -77,21 +77,41 @@ test("the compiled binary conforms to protocol 6 and lists configured models", a
 				client.sendQuery(prompt, f.cwd, undefined, {
 					model: "fixture/org/model",
 				});
+			const source = (await Array.fromAsync(turn("source"))).find(
+				(c) => c.type === "session",
+			)!.sessionId;
+			const fork = await Array.fromAsync(
+				client.sendQuery("fork", f.cwd, source, {
+					model: "fixture/org/model",
+					forkSession: true,
+				}),
+			);
+			expect(fork.at(-2)).toMatchObject({
+				resumed: true,
+				text: "fixture success",
+			});
 			expect(
 				await runProviderConformance({
+					forkTurn: {
+						name: "immutable fork",
+						source,
+						run: async function* () {
+							yield* fork;
+						},
+					},
 					capabilities: client.getCapabilities(),
 					turns: [{ name: "completed", run: () => turn("ordinary") }],
 					failureCases: [
 						{
 							name: "auth",
 							expected: "auth",
-							evidence: "fixture-auth-denied",
+							evidence: "OpenCode authentication failed",
 							run: () => turn("auth-fixture"),
 						},
 						{
 							name: "throttle",
 							expected: "rate_limited",
-							evidence: "fixture-rate-limited",
+							evidence: "OpenCode rate limit exceeded",
 							run: () => turn("throttle-fixture"),
 						},
 					],
@@ -195,6 +215,8 @@ test("a backend ignoring tool choice cannot turn well-formed prose JSON into str
 test("upstream tool conformance observes successful, failed and interrupted reads", async () => {
 	await withFixture(
 		(req) => {
+			if (JSON.stringify(req.messages).includes("fork-probe"))
+				return answer(req, "ready");
 			const count = req.messages.filter((m) => m.role === "tool").length;
 			const file = ["exists.txt", "absent.txt", "blocked.txt"][count];
 			if (!file)
@@ -219,6 +241,15 @@ test("upstream tool conformance observes successful, failed and interrupted read
 				type: "result",
 				failure: { class: "misconfigured" },
 			});
+			const model = "fixture/org/model";
+			const source = (
+				await Array.fromAsync(
+					client.sendQuery("fork-probe", f.cwd, undefined, { model }),
+				)
+			).find((c) => c.type === "session")!.sessionId;
+			const fork = await Array.fromAsync(
+				client.sendQuery("branch", f.cwd, source, { model, forkSession: true }),
+			);
 			const observed = {
 				name: "native read lifecycle",
 				run: async function* () {
@@ -228,6 +259,13 @@ test("upstream tool conformance observes successful, failed and interrupted read
 			expect(
 				await runProviderConformance({
 					capabilities: client.getCapabilities(),
+					forkTurn: {
+						name: "fork",
+						source,
+						run: async function* () {
+							yield* fork;
+						},
+					},
 					turns: [],
 					failureCases: [],
 					toolTurn: observed,

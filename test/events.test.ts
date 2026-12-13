@@ -4,6 +4,7 @@ import type {
 	SessionInboxItem,
 	V2Event,
 } from "@opencode/client";
+import { ClientError } from "@opencode/client";
 import type { ValidateFunction } from "ajv";
 import { STRUCTURED_TOOL } from "../src/constants";
 import {
@@ -155,14 +156,22 @@ test("only completed blocks and assistant steps belonging to the submitted inbox
 			text: "answer",
 			tokens: {
 				input: 34,
-				output: 6,
+				output: 10,
+				calls: ["step", "second"].map(() => ({
+					model: model.id,
+					provider: model.providerID,
+					input: 17,
+					output: 5,
+					cacheRead: 5,
+					cacheWrite: 1,
+				})),
 				total: 44,
 				cacheRead: 10,
 				cacheWrite: 2,
 				cost: 0.75,
 			},
 			cost: 0.75,
-			resolvedModel: { id: model.id },
+			resolvedModel: { id: `${model.providerID}/${model.id}` },
 			stopReason: "end_turn",
 		},
 	]);
@@ -293,8 +302,19 @@ test("V2 typed errors control failure class and retain the cost of partial work"
 		type: "result",
 		isError: true,
 		cost: 1.25,
-		tokens: { input: 17, output: 3, cacheRead: 5, cacheWrite: 1, cost: 1 },
-		failure: { class: "rate_limited", evidence: "Wait", retryAfterMs: 500 },
+		tokens: {
+			input: 17,
+			output: 5,
+			cacheRead: 5,
+			cacheWrite: 1,
+			cost: 1,
+			callsPartial: true,
+		},
+		failure: {
+			class: "rate_limited",
+			evidence: "OpenCode rate limit exceeded (provider.rate-limit, HTTP 429)",
+			retryAfterMs: 500,
+		},
 	});
 	expect(result).not.toHaveProperty("tokens.total");
 	const auth = begin();
@@ -370,11 +390,14 @@ test("a broken stream flushes unfinished text and reasoning once and prefers a c
 		delta("session.reasoning.delta", 1, "ing"),
 		delta("session.text.delta", 1, "part"),
 	].flatMap((e) => turn.accept(e));
-	expect(chunks).toEqual([{ type: "agent_message_chunk", text: "complete" }]);
+	expect(chunks).toEqual([
+		{ type: "heartbeat" },
+		{ type: "agent_message_chunk", text: "complete" },
+	]);
 	chunks.push(
 		...turn.close({ class: "transient", evidence: "connection closed" }),
 	);
-	expect(chunks.slice(1, 3)).toEqual([
+	expect(chunks.slice(2, 4)).toEqual([
 		{ type: "agent_thought_chunk", text: "reasoning" },
 		{ type: "agent_message_chunk", text: "part" },
 	]);
@@ -1062,7 +1085,10 @@ test("native RPC error tags distinguish missing models, rejected credentials and
 			modelID: "missing",
 			message: "Not found",
 		}),
-	).toEqual({ class: "misconfigured", evidence: "Not found" });
+	).toEqual({
+		class: "misconfigured",
+		evidence: "OpenCode rejected the provider configuration or request",
+	});
 	expect(
 		failureFromError({
 			_tag: "ProviderRequestError",
@@ -1070,7 +1096,7 @@ test("native RPC error tags distinguish missing models, rejected credentials and
 			reason: "authentication",
 			message: "Invalid account",
 		}),
-	).toEqual({ class: "auth", evidence: "Invalid account" });
+	).toEqual({ class: "auth", evidence: "OpenCode authentication failed" });
 	expect(
 		failureFromError({
 			_tag: "ProviderRequestError",
@@ -1079,7 +1105,11 @@ test("native RPC error tags distinguish missing models, rejected credentials and
 			message: "Try later",
 			retryAfterMs: 1000,
 		}),
-	).toEqual({ class: "overloaded", evidence: "Try later", retryAfterMs: 1000 });
+	).toEqual({
+		class: "overloaded",
+		evidence: "OpenCode provider overloaded",
+		retryAfterMs: 1000,
+	});
 	expect(failureFromError(new Error("looks like HTTP 429"))).toEqual({
 		class: "unknown",
 		evidence: "looks like HTTP 429",
@@ -1437,4 +1467,241 @@ test("a throwing validator produces one terminal result with the original error"
 	});
 	// The single result is final; a later close adds nothing.
 	expect(turn.accept(end())).toEqual([]);
+});
+
+test("native diagnostics keep the typed decision without forwarding opaque vendor text", () => {
+	const key = crypto.randomUUID();
+	for (const cause of [
+		key,
+		{ type: "provider.transport", status: 503, message: key },
+		{ type: key, message: key },
+		{ _tag: "ProviderRequestError", reason: "authentication", message: key },
+		{ _tag: "UnauthorizedError", message: key },
+		{ message: key, status: "401", retryAfterMs: "500" },
+		new ClientError("Transport", { detail: key }),
+	]) {
+		const failure = failureFromError(cause);
+		expect(JSON.stringify(failure)).not.toContain(key);
+		expect(failure).not.toHaveProperty("retryAfterMs");
+	}
+	const turn = begin();
+	turn.accept(inputStart("child", "subagent"));
+	const chunks = turn.accept(
+		event("session.tool.failed", {
+			...owner,
+			id: "child",
+			executed: false,
+			error: { type: "provider.auth", message: key },
+			content: [{ type: "text", text: key }],
+		}),
+	);
+	expect(JSON.stringify(chunks)).not.toContain(key);
+});
+
+test("only permission.rejected marks a refused tool, once", () => {
+	const turn = begin();
+	for (const type of ["permission.rejected", "tool.execution", "aborted"]) {
+		turn.accept(inputStart(type, "read"));
+		const denied = failure(type, type);
+		const [call, update] = turn.accept(denied);
+		expect(call).toMatchObject({ type: "tool_call", toolCallId: type });
+		expect(update).toMatchObject({
+			status: type === "aborted" ? "cancelled" : "failed",
+		});
+		if (type === "permission.rejected")
+			expect(update).toHaveProperty("refused", true);
+		else expect(update).not.toHaveProperty("refused");
+		expect(turn.accept(denied)).toEqual([]);
+	}
+});
+
+// Waiting for delivery -> running step/compaction -> terminal -> closed.
+// Only active work can send progress. Empty, foreign, replayed and late events
+// cannot extend the watchdog. Heartbeats never carry or split the reply.
+test("throttled activity follows owned live work and stops at completion", () => {
+	let now = 0;
+	const turn = new ObservedTurn(
+		sessionID,
+		"submitted",
+		undefined,
+		undefined,
+		() => now,
+	);
+	const delta = (value: string, id = assistantMessageID): V2Event => ({
+		type: "session.reasoning.delta",
+		data: { ...owner, assistantMessageID: id, ordinal: 0, delta: value },
+		id: String(++seq),
+		created: seq,
+	});
+	const beats = [{ type: "heartbeat" as const }];
+	expect(turn.accept(delta("early"))).toEqual([]);
+	turn.accept(deliver());
+	turn.accept(start());
+	expect(turn.accept(delta("foreign", "other"))).toEqual([]);
+	expect(turn.accept(delta(""))).toEqual([]);
+	expect(turn.accept(delta("a"))).toEqual(beats);
+	expect(turn.accept(delta("b"))).toEqual([]);
+	now += 10000;
+	expect(turn.accept(progress("unseen", { n: 1 }))).toEqual([]);
+	turn.accept(inputStart("one", "shell"));
+	expect(turn.accept(progress("one", {}))).toEqual([]);
+	expect(turn.accept(progress("one", { n: 1 }))).toEqual(beats);
+	turn.accept(success("one", "done"));
+	now += 10000;
+	expect(turn.accept(progress("one", { n: 2 }))).toEqual([]);
+	turn.accept(
+		event("session.step.ended", {
+			...owner,
+			cost: 0,
+			tokens: usage,
+			finish: "stop",
+		}),
+	);
+	expect(turn.accept(delta("late"))).toEqual([]);
+	expect(turn.accept(end())[0]).toEqual({
+		type: "agent_thought_chunk",
+		text: "ab",
+	});
+	now += 10000;
+	expect(turn.accept(delta("late"))).toEqual([]);
+});
+
+test("compaction starts and ends belong to this delivered turn and bill exactly once", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	const compact = () =>
+		event("session.compaction.started", { sessionID, reason: "auto" });
+	const complete = event("session.compaction.ended", {
+		sessionID,
+		reason: "auto",
+		tokens: usage,
+		cost: 1,
+		text: "internal",
+	});
+	expect(turn.accept(compact())).toEqual([]);
+	turn.accept(deliver());
+	expect(turn.accept(complete)).toEqual([]);
+	expect(turn.accept(compact())).toEqual([
+		{ type: "compaction", phase: "started", trigger: "auto" },
+	]);
+	const replay = { ...complete, id: "new" };
+	expect(turn.accept(replay)).toEqual([
+		{ type: "compaction", phase: "completed", trigger: "auto" },
+	]);
+	expect(turn.accept(replay)).toEqual([]);
+	expect(turn.accept(compact())).toHaveLength(1);
+	turn.accept(
+		event("session.compaction.failed", {
+			sessionID,
+			reason: "auto",
+			cost: 2,
+			tokens: usage,
+			error: { type: "provider.transport", message: "secret" },
+		}),
+	);
+	const [result] = turn.accept(end());
+	expect(result).toMatchObject({
+		cost: 3,
+		tokens: { input: 34, total: 44, callsPartial: true },
+	});
+	expect(result).not.toHaveProperty("text");
+	expect(result).not.toHaveProperty("tokens.calls");
+});
+
+test("malformed counters cannot corrupt partial accounting or overwrite a paid step", () => {
+	for (const invalid of [
+		{ ...usage, input: "11" },
+		{ ...usage, cache: null },
+		{ ...usage, reasoning: -1 },
+		{ ...usage, output: 1.5 },
+	]) {
+		const turn = begin();
+		turn.accept(
+			event("session.step.ended", {
+				...owner,
+				cost: 1,
+				tokens: usage,
+				finish: "tool-calls",
+			}),
+		);
+		turn.accept(
+			event("session.step.ended", {
+				...owner,
+				cost: 2,
+				tokens: usage,
+				finish: "tool-calls",
+			}),
+		);
+		turn.accept(start("other"));
+		turn.accept(
+			event("session.step.ended", {
+				...owner,
+				assistantMessageID: "other",
+				cost: -1,
+				tokens: invalid as typeof usage,
+				finish: "stop",
+			}),
+		);
+		const [result] = turn.accept(end());
+		expect(result).toMatchObject({
+			cost: 1,
+			tokens: { input: 17, callsPartial: true },
+		});
+		expect(result).not.toHaveProperty("tokens.total");
+	}
+});
+
+test("replayed retries and cumulative snapshots do not invent paid model requests", () => {
+	const turn = begin();
+	const error = {
+		type: "provider.rate-limit",
+		message: "vendor diagnostic",
+		status: 429,
+	};
+	// 2.5.1 reuses the OpenCode assistant message ID after a 429 retry.
+	turn.accept(
+		event("session.retry.scheduled", { ...owner, attempt: 2, at: 1000, error }),
+	);
+	turn.accept(start());
+	turn.accept(
+		event("session.step.failed", { ...owner, cost: 1, tokens: usage, error }),
+	);
+	turn.accept({
+		type: "session.usage.updated",
+		data: { sessionID, cost: 10, tokens: usage },
+		id: String(++seq),
+		created: seq,
+	});
+	turn.accept(start("different"));
+	turn.accept(
+		event("session.step.ended", {
+			...owner,
+			assistantMessageID: "different",
+			finish: "stop",
+			cost: 2,
+			tokens: usage,
+		}),
+	);
+	const result = turn.accept(end())[0];
+	expect(result).toMatchObject({ cost: 3, tokens: { total: 44 } });
+	expect(result).toHaveProperty("tokens.calls.length", 2);
+});
+
+test("invalid model identities cannot be reported as another backend", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	turn.accept(deliver());
+	const started = start();
+	started.data.model = { ...model, providerID: "invalid/slash" };
+	turn.accept(started);
+	turn.accept(
+		event("session.step.ended", {
+			...owner,
+			finish: "stop",
+			cost: 0,
+			tokens: usage,
+		}),
+	);
+	const result = turn.accept(end())[0];
+	expect(result).not.toHaveProperty("resolvedModel");
+	expect(result).not.toHaveProperty("tokens.calls.0.provider");
+	expect(result).toHaveProperty("tokens.calls.0.input", 17);
 });

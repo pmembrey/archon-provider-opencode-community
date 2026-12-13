@@ -1,15 +1,24 @@
 import {
 	type AgentDefinition,
 	agentDefinitionSchema,
+	findStrictSchemaIssues,
 	type IAgentProvider,
 	type MessageChunk,
+	normalizeJsonSchemaForOpenAiStrict,
 	type ResultChunk,
 	type SendQueryOptions,
 } from "@archon/provider-contract";
 import type { ProviderLogSink } from "@archon/provider-contract/plugin";
 import type { ModelRef } from "@opencode/client";
 import { descriptor } from "./descriptor";
-import { aggregateUsage, failureFromError } from "./events";
+import { UnsupportedRuntimeError } from "./diagnose";
+import {
+	aggregateUsage,
+	compileOutputSchema,
+	failureFromError,
+} from "./events";
+import { broadcast, groupOutput, groupSession, memberSessions } from "./group";
+import { readMcp } from "./mcp";
 import { parseModelRef } from "./model";
 
 export interface SessionArgs {
@@ -19,6 +28,9 @@ export interface SessionArgs {
 	options: SendQueryOptions;
 	agent?: { key: string; config: AgentDefinition };
 	resumeSessionId?: string;
+	validate?: ReturnType<typeof compileOutputSchema>;
+	beforePrompt?: () => Promise<void>;
+	mcp?: Awaited<ReturnType<typeof readMcp>>;
 }
 export type SessionRunner = (args: SessionArgs) => AsyncGenerator<MessageChunk>;
 
@@ -29,28 +41,84 @@ function failed(cause: unknown, previous?: ResultChunk): ResultChunk {
 		isError: true,
 		failure: failureFromError(cause),
 	};
+	if (cause instanceof UnsupportedRuntimeError && result.failure)
+		result.failure.class = "misconfigured";
 	delete result.structuredOutput;
 	return result;
+}
+
+// NodeConfig is an open JSON record on the wire. A malformed selector
+// must never be interpreted as an empty set or absent restriction.
+function checkScope(node: SendQueryOptions["nodeConfig"]) {
+	if (!node) return;
+	for (const field of [
+		"allowed_tools",
+		"denied_tools",
+		"skills",
+		"plugins",
+	] as const) {
+		const list = node[field];
+		if (
+			list !== undefined &&
+			(!Array.isArray(list) ||
+				list.some((item) => typeof item !== "string" || !item.trim()))
+		)
+			throw Error(`Invalid OpenCode node ${field} list.`);
+	}
+	if (
+		node.mcp !== undefined &&
+		(typeof node.mcp !== "string" || !node.mcp.trim())
+	)
+		throw Error("Invalid OpenCode MCP path.");
+	if (
+		node.agents !== undefined &&
+		(!node.agents ||
+			typeof node.agents !== "object" ||
+			Array.isArray(node.agents) ||
+			Object.keys(node.agents).some((key) => !/^[a-zA-Z0-9_-]+$/.test(key)))
+	)
+		throw Error("Invalid named OpenCode agents.");
 }
 
 async function* runAgents(
 	run: SessionRunner,
 	requests: (SessionArgs & { agent: NonNullable<SessionArgs["agent"]> })[],
 	resumed: boolean,
+	output?: ReturnType<typeof groupOutput>,
 ): AsyncGenerator<MessageChunk> {
 	const cancel = new AbortController();
 	const parent = requests[0].options.abortSignal;
 	const signal = parent
 		? AbortSignal.any([parent, cancel.signal])
 		: cancel.signal;
-	const states = requests.map((request) => ({
+	const ready = Promise.withResolvers<void>();
+	let remaining = requests.length;
+	signal.addEventListener("abort", () => ready.resolve(), { once: true });
+	async function beforePrompt() {
+		if (--remaining === 0) ready.resolve();
+		await ready.promise;
+		signal.throwIfAborted();
+	}
+	const messages = broadcast(
+		requests[0].options.turnMessages,
+		requests.length,
+		signal,
+	);
+	void messages
+		?.pump()
+		.catch(() => cancel.abort(Error("OpenCode group steering failed.")));
+	const states = requests.map((request, i) => ({
 		key: request.agent.key,
 		stream: run({
 			...request,
-			options: { ...request.options, abortSignal: signal },
+			beforePrompt,
+			options: {
+				...request.options,
+				abortSignal: signal,
+				turnMessages: messages?.queues[i],
+			},
 		}),
 		text: "",
-		thought: "",
 		result: undefined as ResultChunk | undefined,
 	}));
 	const next = async (i: number) => {
@@ -67,15 +135,18 @@ async function* runAgents(
 	type ToolUpdate = Extract<MessageChunk, { type: "tool_call_update" }>;
 	const open = new Map<string, ToolUpdate>();
 	let failure: ResultChunk | undefined;
+	let sessionId: string | undefined;
+	const sessions = new Map<string, string>();
 	try {
 		while (pending.size && !failure) {
 			const { i, item } = await Promise.race(pending.values());
 			parent?.throwIfAborted();
 			const state = states[i];
 			if (item.done) {
+				messages?.queues[i].close();
 				pending.delete(i);
 				if (!state.result)
-					failure = failed("Unexpected end of OpenCode session");
+					failure = failed(new Error("Unexpected end of OpenCode session"));
 				continue;
 			}
 			const chunk = item.value;
@@ -84,9 +155,15 @@ async function* runAgents(
 					state.text += chunk.text;
 					break;
 				case "agent_thought_chunk":
-					state.thought += chunk.text;
+					yield { ...chunk, text: `## ${state.key}\n\n${chunk.text}` };
 					break;
 				case "session":
+					sessions.set(state.key, chunk.sessionId);
+					if (!sessionId && sessions.size === states.length) {
+						sessionId = groupSession([...sessions]);
+						yield { type: "session", sessionId };
+					}
+					break;
 				case "settled":
 					break;
 				case "result":
@@ -146,9 +223,13 @@ async function* runAgents(
 	const result: ResultChunk = {
 		type: "result",
 		...usage,
-		...(resumed ? { resumed: false } : {}),
+		...(sessionId ? { sessionId } : {}),
+		...(resumed
+			? { resumed: states.every((state) => state.result?.resumed === true) }
+			: {}),
 	};
 	if (failure) {
+		if (failure.sessionNotFound) result.sessionNotFound = true;
 		result.failure = failure.failure ?? {
 			class: "unknown",
 			evidence: "OpenCode agent failed",
@@ -156,23 +237,29 @@ async function* runAgents(
 		result.isError = true;
 	} else {
 		const text = states
-			.map((state) =>
-				[
-					`## ${state.key}`,
-					...(state.thought
-						? [`<thinking>\n${state.thought}\n</thinking>`]
-						: []),
-					state.text || "(no output)",
-				].join("\n\n"),
-			)
+			.map((state) => `## ${state.key}\n\n${state.text || "(no output)"}`)
 			.join("\n\n---\n\n");
-		yield { type: "agent_message_chunk", text };
+		result.text = text;
 		const outputs = states.flatMap(({ key, result }) =>
 			result?.structuredOutput !== undefined
 				? [[key, result.structuredOutput] as const]
 				: [],
 		);
-		if (outputs.length) result.structuredOutput = Object.fromEntries(outputs);
+		const combined = Object.fromEntries(outputs);
+		if (
+			output &&
+			(outputs.length !== states.length || !output.validate(combined))
+		) {
+			result.failure = {
+				class: "schema_unmet",
+				evidence: "The combined agent answers did not match the node schema.",
+			};
+			result.isError = true;
+			delete result.text;
+		} else {
+			if (outputs.length) result.structuredOutput = combined;
+			yield { type: "agent_message_chunk", text };
+		}
 	}
 	yield result;
 }
@@ -188,6 +275,7 @@ export function createProvider(
 		async *sendQuery(prompt, cwd, resumeSessionId, options = {}) {
 			const signal = options.abortSignal;
 			let result: ResultChunk | undefined;
+			let configuring = true;
 			try {
 				signal?.throwIfAborted();
 				if (options.execContext?.kind === "container")
@@ -200,28 +288,78 @@ export function createProvider(
 						"This provider uses OpenCode's native credentials. Remove the Archon user credential binding.",
 					);
 				const node = options.nodeConfig;
-				if (node?.mcp || node?.skills?.length || node?.plugins?.length)
+				checkScope(node);
+				if (node?.plugins?.length)
 					throw Error(
-						"OpenCode workflow nodes do not support named MCP servers, skills or plugins.",
+						"OpenCode workflow nodes do not support external plugins.",
 					);
 				const model = parseModelRef(
 					options.model ?? options.assistantConfig?.model,
 				);
-				const base = { prompt, cwd, model, options };
+				const keys = Object.keys(node?.agents ?? {});
+				const members = memberSessions(
+					resumeSessionId,
+					keys,
+					options.forkSession,
+				);
+				let validate: SessionArgs["validate"];
+				if (options.outputFormat) {
+					const original = options.outputFormat.schema;
+					if (original.type !== "object")
+						throw Error("OpenCode result tools require a root object schema.");
+					// Validate the authored schema before preparation can overwrite a malformed field.
+					validate = compileOutputSchema(original);
+					const schema = normalizeJsonSchemaForOpenAiStrict(original);
+					const issue = findStrictSchemaIssues(schema, "output_format")[0];
+					if (issue)
+						throw Error(
+							"OpenCode requires complete strict object schemas at " +
+								issue.schemaPath +
+								" (" +
+								issue.kind +
+								").",
+						);
+					options = {
+						...options,
+						outputFormat: { type: "json_schema", schema },
+					};
+				}
+				const output =
+					keys.length > 1 && options.outputFormat && validate
+						? groupOutput(options.outputFormat.schema, keys, validate)
+						: undefined;
+				const mcp = await readMcp(node?.mcp, cwd);
+				const base = { prompt, cwd, model, options, mcp, validate };
 				const agents = Object.entries(node?.agents ?? {}).map(([key, raw]) => {
-					const config = agentDefinitionSchema.parse(raw);
+					const parsed = agentDefinitionSchema.strict().safeParse(raw);
+					if (!parsed.success)
+						throw Error("Invalid OpenCode agent definition.");
+					const config = parsed.data;
+					const member = output?.members.get(key);
 					return {
 						...base,
 						model:
 							config.model === undefined ? model : parseModelRef(config.model),
 						agent: { key, config },
+						resumeSessionId: members.get(key),
+						validate: member?.validate ?? validate,
+						options: member
+							? {
+									...options,
+									outputFormat: {
+										type: "json_schema" as const,
+										schema: member.schema,
+									},
+								}
+							: options,
 					};
 				});
 				if (agents.length > 1 && !node?.nodeId)
 					throw Error("OpenCode multi-agent nodes require a nodeId.");
+				configuring = false;
 				const session =
 					agents.length > 1
-						? runAgents(run, agents, Boolean(resumeSessionId))
+						? runAgents(run, agents, Boolean(resumeSessionId), output)
 						: run({ ...(agents[0] ?? base), resumeSessionId });
 				for await (const chunk of session) {
 					signal?.throwIfAborted();
@@ -234,6 +372,10 @@ export function createProvider(
 			} catch (cause) {
 				signal?.throwIfAborted();
 				result = failed(cause, result);
+				if (result.failure && configuring) {
+					result.failure.class = "misconfigured";
+					result.errors = [result.failure.evidence];
+				}
 			}
 			signal?.throwIfAborted();
 			if (result.failure)

@@ -1,6 +1,11 @@
+import {
+	type ProviderModelList,
+	reportedCostUsd,
+} from "@archon/provider-contract";
 import { clampEffort, isEffortRung } from "@archon/provider-contract/effort";
 import {
 	ClientError,
+	type ModelInfo,
 	type ModelRef,
 	type OpenCodeClient,
 } from "@opencode/client";
@@ -18,7 +23,10 @@ export function parseModelRef(value: unknown): ModelRef {
 // The advertised ID is `providerID/nativeID` and must parse back to the same
 // two values. Padding or a slash in the provider changes what selecting the
 // entry resolves to, so an entry that cannot round-trip is not representable.
-function roundTrips(providerID: string, id: string): boolean {
+export function isRepresentableModel(model: ModelRef): boolean {
+	if (typeof model?.providerID !== "string" || typeof model.id !== "string")
+		return false;
+	const { providerID, id } = model;
 	try {
 		const parsed = parseModelRef(`${providerID}/${id}`);
 		return parsed.providerID === providerID && parsed.id === id;
@@ -45,19 +53,47 @@ async function readChatModels(
 		!Array.isArray(data) ||
 		data.some(
 			(m) =>
-				!m ||
-				typeof m.providerID !== "string" ||
-				m.providerID.trim().length === 0 ||
-				typeof m.id !== "string" ||
-				m.id.trim().length === 0 ||
+				!isRepresentableModel(m) ||
 				typeof m.name !== "string" ||
-				m.name.trim().length === 0 ||
-				!roundTrips(m.providerID, m.id),
+				m.name.trim().length === 0,
 		)
 	)
 		throw new Error("OpenCode returned an invalid model catalog");
 
 	return data;
+}
+
+// Both tested V2 releases expose reasoning controls as resolved variants,
+// not a reasoning flag. Details can represent only a single untiered rate.
+// https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/variant.ts
+function catalogEntry(m: ModelInfo): ProviderModelList["models"][number] {
+	const entry = { id: `${m.providerID}/${m.id}`, label: m.name };
+	const contextWindow = m.limit?.context;
+	if (
+		!Number.isSafeInteger(contextWindow) ||
+		contextWindow <= 0 ||
+		!Array.isArray(m.cost) ||
+		!Array.isArray(m.variants) ||
+		m.variants.some((v) => typeof v?.id !== "string" || !v.id.trim())
+	)
+		return entry;
+	const base = m.cost.filter((rate) => rate && rate.tier === undefined);
+	if (base.length !== 1) return entry;
+	const input = reportedCostUsd(base[0].input);
+	const output = reportedCostUsd(base[0].output);
+	if (input === undefined || output === undefined) return entry;
+	return {
+		...entry,
+		details: {
+			provider: m.providerID,
+			modelId: m.id,
+			reasoning: m.variants.some(
+				(v) => isEffortRung(v.id) || v.id === "thinking",
+			),
+			contextWindow,
+			cost: { input, output },
+		},
+	};
 }
 
 export async function listChatModels(
@@ -67,9 +103,7 @@ export async function listChatModels(
 ) {
 	const data = await readChatModels(client, cwd, signal);
 	return {
-		models: data
-			.map((m) => ({ id: `${m.providerID}/${m.id}`, label: m.name }))
-			.sort((a, b) => a.id.localeCompare(b.id)),
+		models: data.map(catalogEntry).sort((a, b) => a.id.localeCompare(b.id)),
 	};
 }
 

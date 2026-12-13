@@ -439,10 +439,12 @@ test.skipIf(!baseline || !v1 || !v2)(
 					expect(answers).toEqual([receipt]);
 					expect(recalls).toEqual(["history verified"]);
 				}
+				if (version === 2)
+					expect(result.resolvedModel?.id).toBe(`fixture/${nativeModel}`);
 				runs.push({
 					tool: tool?.name,
 					status: done?.status,
-					model: result.resolvedModel?.id,
+					model: result.resolvedModel?.id.replace(/^fixture\//, ""),
 					input: result.tokens?.input,
 					output: result.tokens?.output,
 					total: result.tokens?.total,

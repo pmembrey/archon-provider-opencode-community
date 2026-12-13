@@ -17,6 +17,15 @@ test.skipIf(!archon)(
 			(req) => {
 				requests++;
 				expect(req.reasoning_effort).toBe("high");
+				if (
+					req.tools?.some((t) => t.function.name === "archon_submit_result")
+				) {
+					expect(
+						JSON.stringify(req.messages.filter((m) => m.role === "assistant")),
+					).toContain(token);
+					return callTool(req, "archon_submit_result", { answer: token });
+				}
+				if (requests > 2) return answer(req, "submitted");
 				if (requests === 1)
 					return callTool(req, "read", { path: "fixture.txt" });
 				expect(
@@ -69,6 +78,23 @@ test.skipIf(!archon)(
 						"      Verify the newly built provider can pass file-backed answers to Archon.",
 						"      This checks the install path before the plugin is used for real work.",
 						"      Read only fixture.txt. Return exactly its value. Archon must record that value as the node output.",
+						"  - id: compare",
+						"    depends_on: [read]",
+						"    prompt: Review the previous answer and independently return a result.",
+						"    agents:",
+						"      first: { description: First reviewer, prompt: Return an answer }",
+						"      second: { description: Second reviewer, prompt: Return an answer }",
+						"    output_format:",
+						"      type: object",
+						"      properties:",
+						...["first", "second"].map(
+							(key) =>
+								"        " +
+								key +
+								": { type: object, properties: { answer: { type: string } }, required: [answer], additionalProperties: false }",
+						),
+						"      required: [first, second]",
+						"      additionalProperties: false",
 						"",
 					].join("\n"),
 				);
@@ -100,7 +126,16 @@ test.skipIf(!archon)(
 						)
 						.get();
 					expect(row?.output).toContain(token);
-					expect(requests).toBe(2);
+					const group = db
+						.query<{ output: string }, []>(
+							"SELECT json_extract(data,'$.node_output') AS output FROM remote_agent_workflow_events WHERE event_type='node_completed' AND step_name='compare'",
+						)
+						.get();
+					expect(JSON.parse(group!.output)).toEqual({
+						first: { answer: token },
+						second: { answer: token },
+					});
+					expect(requests).toBe(6);
 				} finally {
 					db.close();
 				}
