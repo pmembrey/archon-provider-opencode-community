@@ -6,6 +6,8 @@ import {
 	runProviderConformance,
 } from "@archon/provider-contract/conformance";
 import { STRUCTURED_TOOL } from "../src/constants";
+import { createProvider } from "../src/provider";
+import { streamSession, withService } from "../src/runtime";
 import { answer, callTool, withFixture } from "./fixture";
 
 test("the compiled binary conforms to protocol 6 and lists configured models", async () => {
@@ -185,9 +187,12 @@ test("an ordinary tool can run before the schema-bearing final tool", async () =
 	);
 }, 30000);
 
-test("a backend ignoring tool choice cannot turn well-formed prose JSON into structured output", async () => {
+test("a backend ignoring required tool choice can return a validated JSON answer", async () => {
 	await withFixture(
-		(req) => answer(req, '{"value":"unsubmitted"}'),
+		(req) => {
+			expect(req.tool_choice).toBe("required");
+			return answer(req, '{"value":"unsubmitted"}');
+		},
 		async (f) => {
 			const { client } = await f.connect();
 			const chunks = await Array.fromAsync(
@@ -205,8 +210,9 @@ test("a backend ignoring tool choice cannot turn well-formed prose JSON into str
 			);
 			expect(chunks.at(-2)).toMatchObject({
 				type: "result",
-				isError: true,
-				failure: { class: "schema_unmet" },
+				text: '{"value":"unsubmitted"}',
+				structuredOutput: { value: "unsubmitted" },
+				tokens: { input: 7, output: 3 },
 			});
 		},
 	);
@@ -219,18 +225,39 @@ test("upstream tool conformance observes successful, failed and interrupted read
 				return answer(req, "ready");
 			const count = req.messages.filter((m) => m.role === "tool").length;
 			const file = ["exists.txt", "absent.txt", "blocked.txt"][count];
-			if (!file)
-				throw new Error("OpenCode continued past an unanswered permission");
+			if (!file) throw Error("OpenCode continued past interruption");
 			return callTool(req, "read", { path: file }, `call-${count}`);
 		},
 		async (f) => {
 			await writeFile(join(f.cwd, "exists.txt"), "fixture");
 			await writeFile(join(f.cwd, "blocked.txt"), "unread");
 			const { client } = await f.connect();
-			const chunks = await Array.fromAsync(
-				client.sendQuery("Read the files.", f.cwd, undefined, {
-					model: "fixture/org/model",
-				}),
+			const model = "fixture/org/model";
+			// Keep access to the native session so we can interrupt the running
+			// tool without cancelling Archon's subscription to its terminal events.
+			const chunks = await withService(
+				f.cwd,
+				f.env,
+				undefined,
+				async (native) => {
+					const provider = createProvider((args) =>
+						streamSession(native, args),
+					);
+					const observed = [];
+					let sessionID = "";
+					for await (const chunk of provider.sendQuery(
+						"Read the files.",
+						f.cwd,
+						undefined,
+						{ model },
+					)) {
+						observed.push(chunk);
+						if (chunk.type === "session") sessionID = chunk.sessionId;
+						if (chunk.type === "tool_call" && chunk.toolCallId === "call-2")
+							await native.session.interrupt({ sessionID, resume: false });
+					}
+					return observed;
+				},
 			);
 			expect(
 				chunks
@@ -239,9 +266,8 @@ test("upstream tool conformance observes successful, failed and interrupted read
 			).toEqual(["completed", "failed", "cancelled"]);
 			expect(chunks.at(-2)).toMatchObject({
 				type: "result",
-				failure: { class: "misconfigured" },
+				stopReason: "cancelled",
 			});
-			const model = "fixture/org/model";
 			const source = (
 				await Array.fromAsync(
 					client.sendQuery("fork-probe", f.cwd, undefined, { model }),

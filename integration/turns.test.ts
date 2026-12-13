@@ -105,6 +105,51 @@ test(
 	deadline,
 );
 
+test(
+	"a new checkout starts fresh and leaves the original session resumable",
+	async () => {
+		const histories: unknown[][] = [];
+		await withFixture(
+			(req) => {
+				histories.push(
+					req.messages
+						.filter((m) => m.role === "assistant")
+						.map((m) => m.content),
+				);
+				return answer(req, `answer-${histories.length}`);
+			},
+			async (f) => {
+				const other = join(f.cwd, "../worktree");
+				await mkdir(other);
+				const { client } = await f.connect();
+				const send = (cwd: string, id?: string) =>
+					Array.fromAsync(client.sendQuery("go", cwd, id, { model }));
+				const source = result(await send(f.cwd)).sessionId;
+				expect(source).toBeTruthy();
+				const fresh = await send(other, source);
+				expect(fresh[0]).toMatchObject({
+					type: "warning",
+					code: "opencode.resume_failed",
+					message: expect.stringContaining("Starting fresh conversation"),
+				});
+				const replacement = result(fresh);
+				expect(replacement).toMatchObject({ resumed: false, text: "answer-2" });
+				expect(replacement.sessionId).not.toBe(source);
+				expect(result(await send(other, replacement.sessionId))).toMatchObject({
+					resumed: true,
+					sessionId: replacement.sessionId,
+				});
+				expect(result(await send(f.cwd, source))).toMatchObject({
+					resumed: true,
+					sessionId: source,
+				});
+				expect(histories).toEqual([[], [], ["answer-2"], ["answer-1"]]);
+			},
+		);
+	},
+	deadline,
+);
+
 test.skipIf(process.platform === "win32")(
 	"a cold native service exit is reported and only startup is retried",
 	async () => {
@@ -367,16 +412,26 @@ test(
 );
 
 test(
-	"an unanswered native permission terminates the pending read",
+	"unattended read and shell prompts refuse only the tools and let the turn finish",
 	async () => {
 		const called: CompletionRequest[] = [];
 		await withFixture(
 			(req) => {
 				called.push(req);
-				return callTool(req, "read", { path: "fixture.txt" });
+				if (called.length === 1)
+					return callTool(req, "read", { path: "fixture.txt" });
+				if (called.length === 2)
+					return callTool(
+						req,
+						"shell",
+						{ command: "echo hello", description: "greet" },
+						"second",
+					);
+				return answer(req, "finished without reading");
 			},
 			async (fixture) => {
-				await writeFile(join(fixture.cwd, "fixture.txt"), crypto.randomUUID());
+				const secret = crypto.randomUUID();
+				await writeFile(join(fixture.cwd, "fixture.txt"), secret);
 				const { client } = await fixture.connect();
 				const chunks = await Array.fromAsync(
 					client.sendQuery("Read the fixture", fixture.cwd, undefined, {
@@ -384,18 +439,28 @@ test(
 					}),
 				);
 				expect(result(chunks)).toMatchObject({
-					isError: true,
-					failure: { class: "misconfigured" },
+					text: "finished without reading",
+					stopReason: "end_turn",
 				});
-				expect(result(chunks).failure?.evidence).toContain("read");
-				expect(chunks).toContainEqual({
-					type: "tool_call_update",
-					toolCallId: "call-fixture",
-					status: "cancelled",
-				});
-				expect(called).toHaveLength(1);
+				expect(
+					chunks.filter((c) => c.type === "tool_call_update"),
+				).toMatchObject([
+					{
+						toolCallId: "call-fixture",
+						status: "failed",
+						refused: true,
+					},
+					{ toolCallId: "second", status: "failed", refused: true },
+				]);
+				expect(called).toHaveLength(3);
+				expect(JSON.stringify([called, chunks])).not.toContain(secret);
 			},
-			{ permissions: [{ action: "read", resource: "*", effect: "ask" }] },
+			{
+				permissions: [
+					{ action: "read", resource: "*", effect: "ask" },
+					{ action: "shell", resource: "*", effect: "ask" },
+				],
+			},
 		);
 	},
 	deadline,

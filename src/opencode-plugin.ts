@@ -574,8 +574,15 @@ export default {
 		await ctx.session.hook("experimental.idle", (event) => {
 			// The final model step has finished. A later synthetic or operator
 			// request in this session must not inherit the submitted turn.
+			const state = turns.get(event.sessionID);
 			turns.delete(event.sessionID);
 			queued.delete(event.sessionID);
+			// Text recovery has no result-tool execute hook to check the transport.
+			// On 2.4.3 and 2.5.1 an idle hook error fails execution before success.
+			if (schema && state && !state.submitted && state.transport !== "enforced")
+				throw Error(
+					"OpenCode driver did not use a supported structured-output transport",
+				);
 		});
 		// Interruption and failure do not run the idle hook. Retire the active
 		// turn from the terminal event, but keep queued prompts for delivery.

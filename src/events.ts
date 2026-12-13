@@ -9,6 +9,7 @@ import {
 } from "@archon/provider-contract";
 import type {
 	ModelRef,
+	PermissionAsked,
 	SessionCompactionEnded,
 	SessionCompactionFailed,
 	SessionInboxItem,
@@ -499,7 +500,23 @@ type Block = Extract<
 	MessageChunk,
 	{ type: "agent_message_chunk" | "agent_thought_chunk" }
 >;
+// Accept only the whole answer. Extracting a substring could select an example
+// from prose or hide a second, conflicting answer.
+function parseFinalAnswer(blocks: string[]): Tool["input"] {
+	const text = blocks.join("").trim();
+	const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/i.exec(text);
+	try {
+		const value = JSON.parse(fence?.[1] ?? text);
+		return value !== null && typeof value === "object" && !Array.isArray(value)
+			? value
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 type Step = {
+	answer?: string[];
 	usage?: Usage;
 	model?: ModelRef;
 	tools: Map<string, Tool>;
@@ -613,6 +630,7 @@ export class ObservedTurn {
 		ReturnType<typeof inboxItemInfo>
 	>();
 	private readonly text: string[] = [];
+	private readonly permissions = new Set<string>();
 	private readonly validate?: ValidateFunction;
 	private submitted = false;
 	private delivered = false;
@@ -640,6 +658,20 @@ export class ObservedTurn {
 		if (now - this.lastHeartbeat < 1000) return [];
 		this.lastHeartbeat = now;
 		return [{ type: "heartbeat" }];
+	}
+
+	takePermission({ sessionID, source, id }: PermissionAsked["data"]): boolean {
+		if (this.done || !this.delivered || sessionID !== this.sessionId)
+			return false;
+		if (source) {
+			const tool = this.steps.get(source.messageID)?.tools.get(source.id);
+			if (!tool || tool.closed) return false;
+		}
+		if (typeof id !== "string" || !id)
+			throw Error("Invalid OpenCode permission ID");
+		if (this.permissions.has(id)) return false;
+		this.permissions.add(id);
+		return true;
 	}
 
 	accept(event: V2Event | SessionLogItem): MessageChunk[] {
@@ -790,17 +822,6 @@ export class ObservedTurn {
 		}
 		if (!this.delivered) return [];
 		if (event.type === "session.execution.succeeded") return this.finish();
-		if (event.type === "permission.asked") {
-			if (event.data.source && !this.steps.has(event.data.source.messageID))
-				return [];
-			return this.close({
-				class: "misconfigured",
-				evidence:
-					"OpenCode requested permission for " +
-					event.data.action +
-					". An unattended workflow cannot answer this permission prompt.",
-			});
-		}
 		// Both tested CLIs report compaction outside the normal step lifecycle.
 		// A manual compaction delivered via a foreign inbox item still fails above.
 		switch (event.type) {
@@ -843,6 +864,7 @@ export class ObservedTurn {
 			this.stopReason = undefined;
 			this.steps.set(assistantMessageID, {
 				model: identity,
+				answer: this.validate ? [] : undefined,
 				tools: new Map(),
 				pending: new Map(),
 			});
@@ -857,6 +879,8 @@ export class ObservedTurn {
 				const { finish } = event.data;
 				if (step.usage) return [];
 				step.usage = measuredUsage(event.data, step);
+				if (event.type === "session.step.failed" || finish !== "stop")
+					step.answer = undefined;
 				this.stopReason =
 					finish === "stop"
 						? "end_turn"
@@ -913,7 +937,10 @@ export class ObservedTurn {
 						: "agent_thought_chunk";
 				step.pending.delete(type + event.data.ordinal);
 				if (!event.data.text) return [];
-				if (type === "agent_message_chunk") this.text.push(event.data.text);
+				if (type === "agent_message_chunk") {
+					this.text.push(event.data.text);
+					step.answer?.push(event.data.text);
+				}
 				return [{ type, text: event.data.text }];
 			}
 			case "session.tool.input.started": {
@@ -1050,13 +1077,17 @@ export class ObservedTurn {
 		if (this.done) return [];
 		this.done = true;
 		const chunks: MessageChunk[] = [];
+		let lastStep: Step | undefined;
+		let attemptedResult = false;
 		for (const step of this.steps.values()) {
+			lastStep = step;
 			// A transport failure may prevent the final block snapshot from arriving.
 			for (const block of step.pending.values()) {
 				if (block.type === "agent_message_chunk") this.text.push(block.text);
 				chunks.push(block);
 			}
 			for (const tool of step.tools.values()) {
+				if (tool.name === STRUCTURED_TOOL) attemptedResult = true;
 				if (!tool.closed) {
 					chunks.push(...closeTool(tool, "cancelled"));
 					failure ??= {
@@ -1067,6 +1098,15 @@ export class ObservedTurn {
 			}
 		}
 		if (!failure && this.validate) {
+			// Failed submissions must go through the result tool's correction path.
+			// Never parse earlier commentary, reasoning, or partial stream deltas.
+			if (
+				!attemptedResult &&
+				lastStep?.answer?.length &&
+				!lastStep.tools.size &&
+				!lastStep.pending.size
+			)
+				this.structured = parseFinalAnswer(lastStep.answer);
 			let valid = false;
 			let thrown: unknown;
 			try {

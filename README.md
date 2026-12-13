@@ -60,7 +60,12 @@ The provider looks up the selected model's variants in the project's OpenCode ca
 
 ## Sessions and named agents
 
-Archon can fork a completed session without changing the original. The source must belong to the same checkout and be idle. A fork or an explicit in-place continuation requires an empty inbox. A missing source returns `sessionNotFound` so Archon can decide whether to start over. Legacy single-session resume can join the existing queue and warns before falling back to a fresh session if the source is gone.
+Archon can fork a completed session without changing the original. The source must belong to the same checkout and be idle. A fork or an explicit in-place continuation requires an empty inbox. Ordinary single-session resume can join the existing queue.
+
+If the source is missing or belongs to a different or deleted worktree, the provider leaves the old session untouched.
+
+- Ordinary single-session resume warns “Starting fresh conversation”, creates a session in the requested checkout and reports `resumed: false`.
+- Explicit forks, in-place continuations and group resumes report `sessionNotFound` before any model work so Archon can decide whether to start over. Named resumes require the original history.
 
 A node with multiple agents starts them concurrently. Each agent gets its own history, model, instructions, tools and skills. The provider checks all agents before sending any prompt. If an agent fails, the provider cancels its siblings and includes their measured usage. Answers appear in declaration order. Reasoning stays in thought events. Open tool calls retain observed outcomes or receive a cancellation.
 
@@ -70,7 +75,9 @@ Engine messages reach each active member in order at the next model step. They c
 
 ## Structured results
 
-Use a tool-capable backend. The provider requires a schema-bearing `archon_submit_result` call and validates the submitted arguments. It never accepts JSON from assistant prose. OpenAI-compatible transports receive a strict function definition. Gemini uses required tool selection. Actual decoding guarantees depend on the backend. Integration tests exercise OpenAI-compatible and Gemini Interactions requests against local endpoints. Unit tests also cover Responses, Messages and Gemini GenerateContent.
+Use a tool-capable backend. The provider requests a schema-bearing `archon_submit_result` call and validates the submitted arguments. OpenAI-compatible transports receive a strict function definition. Gemini uses required tool selection. Actual decoding guarantees depend on the backend. Integration tests exercise OpenAI-compatible and Gemini Interactions requests against local endpoints. Unit tests also cover Responses, Messages and Gemini GenerateContent.
+
+If the backend ignores required tool selection and finishes successfully without attempting the result tool, the provider checks the final assistant step for one complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, reasoning, surrounding prose, incomplete output and failed result calls cannot supply an answer.
 
 Use an object at the root and list every property in `required`, including nested fields. Strict preparation closes objects. Use nullable fields for optional values. Unknown formats, unsupported schema conversions and the optional format bounds such as `formatMinimum` fail before inference.
 
@@ -91,14 +98,14 @@ For a group, declare one object property per agent. Each agent sees only its por
       additionalProperties: false
 ```
 
-For a workflow node with a node ID, an invalid submission that reaches the result handler gets one correction opportunity in the same turn. Only the result tool is available during correction. This can cost another model step and remains subject to native step limits. A missing submission, exhausted correction or invalid combined result fails the node. Archon does not start an additional correction loop.
+For a workflow node with a node ID, an invalid submission that reaches the result handler gets one correction opportunity in the same turn. Only the result tool is available during correction. This can cost another model step and remains subject to native step limits. A missing or invalid answer, exhausted correction or invalid combined result fails the node with `schema_unmet`. Archon does not start an additional correction loop.
 
 ## Capability scoping
 
 The provider verifies the effective plugin, skill and MCP inventories before inference. It leaves operator-authored files intact.
 
 - Each named agent gets the node's `skills` plus its own declared skills. Use exact native IDs. Missing skills and unexpected inventory entries stop the turn.
-- `allowed_tools` limits the node to named tools. An empty list disables ordinary tools. `denied_tools` and agent `disallowedTools` take priority. Use exact names without globs or argument selectors. Names are matched case-insensitively, with `bash`, `task` and `apply_patch` mapped to `shell`, `subagent` and `patch`. Agent `tools` promotes selected tools out of Code Mode. Operator denials still apply. An unattended permission prompt fails the turn.
+- `allowed_tools` limits the node to named tools. An empty list disables ordinary tools. `denied_tools` and agent `disallowedTools` take priority. Use exact names without globs or argument selectors. Names are matched case-insensitively, with `bash`, `task` and `apply_patch` mapped to `shell`, `subagent` and `patch`. Agent `tools` promotes selected tools out of Code Mode. Operator denials still apply. When OpenCode asks for permission during an unattended turn, the provider rejects the request. The model can continue without that action. Direct tool calls report `refused: true`. Code Mode can return the denial inside the `execute` result.
 - `mcp` names a JSON file relative to the checkout or an absolute path. Supply a server map directly or under a single `mcpServers` key. Use letters, digits, underscores and hyphens for server names. Local servers take `command`, `args` and `env`, or native command arrays and `environment`. Remote HTTP(S) servers take `url` and literal `headers`. Variable substitutions, implicit OAuth, Code Mode and unknown options are refused. All selected servers must connect within five seconds.
 - Archon native tools run in the host through protocol 6 callbacks. A private per-turn Unix socket binds calls to the owning session and checks arguments against the contract. The host handler validates authored JSON Schema inputs. Tool results and intentional handler errors go to the model. Keep secrets out of both.
 
@@ -117,7 +124,7 @@ Background work is `unobserved`. A pending native job may end when its service c
 ## Troubleshooting
 
 - A turn fails immediately with no model output: check that OpenCode V2 is on the host's `PATH` and that the workflow's `model` names a `backend/model` reference exactly as your OpenCode configuration spells it, including slashes.
-- A turn fails on a tool call that was waiting for a permission decision: unattended native permission prompts fail the turn by design; grant the tool in the agent's or OpenCode's permission configuration beforehand.
+- If a tool reports `refused: true`, review the agent and OpenCode permissions. Set a narrow allow rule for the required resource if the workflow should have access. An `ask` rule results in a refusal during unattended work.
 - For a scope error, check exact skill IDs, MCP connectivity, inline configuration conflicts and the native policy. Remove workflow `plugins` declarations.
 
 ## Verify
