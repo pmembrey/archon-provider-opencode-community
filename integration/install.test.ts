@@ -16,6 +16,7 @@ test.skipIf(!archon)(
 		await withFixture(
 			(req) => {
 				requests++;
+				expect(req.reasoning_effort).toBe("high");
 				if (requests === 1)
 					return callTool(req, "read", { path: "fixture.txt" });
 				expect(
@@ -61,6 +62,7 @@ test.skipIf(!archon)(
 						"description: Verify the freshly installed OpenCode adapter before using it for workflows.",
 						"provider: opencode-community",
 						"model: fixture/org/model",
+						"effort: high",
 						"nodes:",
 						"  - id: read",
 						"    prompt: |",

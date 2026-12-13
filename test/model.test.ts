@@ -1,15 +1,22 @@
 import { expect, test } from "bun:test";
 import { OpenCode } from "@opencode/client";
-import { listChatModels, parseModelRef } from "../src/model";
+import { listChatModels, modelWithEffort, parseModelRef } from "../src/model";
 
-function catalog(response: Response) {
-	const client = OpenCode.make({
+function catalogClient(response: Response) {
+	return OpenCode.make({
 		baseUrl: "http://fixture.invalid",
 		fetch: Object.assign(async () => response, {
 			preconnect: fetch.preconnect,
 		}),
 	});
-	return listChatModels(client, "/checkout", new AbortController().signal);
+}
+
+function catalog(response: Response) {
+	return listChatModels(
+		catalogClient(response),
+		"/checkout",
+		new AbortController().signal,
+	);
 }
 
 test("model discovery distinguishes an empty catalog from an invalid service response", async () => {
@@ -86,4 +93,38 @@ test("user-entered model references keep their existing whitespace handling", ()
 		providerID: "custom",
 		id: "a b",
 	});
+});
+
+test("effort rejects invalid levels and unusable catalog variants before choosing a model", async () => {
+	const model = { providerID: "fixture", id: "org/model" };
+	const entry = { ...model, name: "Fixture", variants: [{ id: "low" }] };
+	const resolve = (data: unknown[], effort: unknown) =>
+		modelWithEffort(
+			catalogClient(Response.json({ data })),
+			"/checkout",
+			model,
+			effort,
+			new AbortController().signal,
+		);
+	for (const effort of [null, false, 1, "HIGH", "unknown"])
+		await expect(resolve([entry], effort)).rejects.toThrow(
+			"Invalid Archon effort",
+		);
+	for (const data of [[], [entry, entry], [{ ...entry, providerID: "other" }]])
+		await expect(resolve(data, "high")).rejects.toThrow("unique catalog entry");
+	for (const variants of [
+		null,
+		"high",
+		[null],
+		[{ id: 1 }],
+		[{ id: " " }],
+		[{ id: "low" }, { id: "low" }],
+	])
+		await expect(resolve([{ ...entry, variants }], "high")).rejects.toThrow(
+			/variant/,
+		);
+	for (const variants of [[], [{ id: "none" }, { id: "custom" }]])
+		await expect(resolve([{ ...entry, variants }], "high")).rejects.toThrow(
+			"no reasoning variant",
+		);
 });
