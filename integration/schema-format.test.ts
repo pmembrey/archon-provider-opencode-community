@@ -63,6 +63,11 @@ test("a workflow gets one result-only correction within the same turn", async ()
 					STRUCTURED_TOOL,
 				]);
 				expect(JSON.stringify(req.messages)).toContain("yesterday");
+				const feedback = JSON.stringify(
+					req.messages.filter((m) => m.role === "tool"),
+				);
+				expect(feedback).toContain("#/properties/at/format");
+				expect(feedback).toContain("date-time");
 				return callTool(req, STRUCTURED_TOOL, {
 					at: correct ? at : "tomorrow",
 				});
@@ -82,6 +87,11 @@ test("a workflow gets one result-only correction within the same turn", async ()
 					}),
 				);
 				expect(step).toBe(3);
+				const firstFailure = chunks.find((c) => c.type === "tool_call_update");
+				expect(firstFailure).toMatchObject({
+					output: expect.stringContaining("#/properties/at/format"),
+				});
+				expect(JSON.stringify(firstFailure)).not.toContain("yesterday");
 				expect(chunks.filter((c) => c.type === "session")).toHaveLength(1);
 				expect(
 					chunks
@@ -96,6 +106,66 @@ test("a workflow gets one result-only correction within the same turn", async ()
 				});
 				if (!correct)
 					expect(chunks.at(-2)).not.toHaveProperty("structuredOutput");
+			}
+		},
+	);
+}, 30000);
+
+// Probed on 2.4.3 and 2.5.1. Missing arguments fail before the handler.
+// A rejected date-time gets a result-only request. A second rejection
+// gets a closing request without any tools.
+test("a failed submission can be followed by valid fenced JSON even after the tool retry", async () => {
+	let attempts = 0;
+	let missing = false;
+	let step = 0;
+	await withFixture(
+		(req) => {
+			step++;
+			if (step <= attempts)
+				return callTool(req, STRUCTURED_TOOL, missing ? {} : { at: "invalid" });
+			if (missing)
+				expect(
+					JSON.stringify(req.messages.filter((m) => m.role === "tool")),
+				).toContain("tool.execution");
+			else if (attempts === 1)
+				expect(req.tools?.map((t) => t.function.name)).toEqual([
+					STRUCTURED_TOOL,
+				]);
+			else {
+				expect(req.tools ?? []).toHaveLength(0);
+				expect(
+					JSON.stringify(req.messages.filter((m) => m.role === "system")),
+				).toContain("Return only the complete corrected JSON object");
+			}
+			return answer(req, `\`\`\`json\n${JSON.stringify({ at })}\n\`\`\``);
+		},
+		async (f) => {
+			const { client } = await f.connect();
+			for ([attempts, missing] of [
+				[2, false],
+				[1, true],
+				[1, false],
+			] as const) {
+				step = 0;
+				const chunks = await Array.fromAsync(
+					client.sendQuery("Submit a timestamp.", f.cwd, undefined, {
+						model: "fixture/org/model",
+						nodeConfig: { nodeId: "clock" },
+						outputFormat: { type: "json_schema", schema },
+					}),
+				);
+				expect(step).toBe(attempts + 1);
+				expect(
+					chunks
+						.filter((c) => c.type === "tool_call_update")
+						.map((c) => c.status),
+				).toEqual(Array(attempts).fill("failed"));
+				const result = chunks.at(-2);
+				expect(result).toMatchObject({
+					structuredOutput: { at },
+					tokens: { input: 7 * (attempts + 1), output: 3 * (attempts + 1) },
+				});
+				expect(result).not.toHaveProperty("failure");
 			}
 		},
 	);

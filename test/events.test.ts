@@ -236,11 +236,11 @@ const answerSchema = {
 	required: ["answer"],
 	additionalProperties: false,
 };
-test("a result tool attempt takes precedence over text, including a failed attempt", () => {
-	for (const [input, status, valid] of [
-		[{ answer: 42 }, "completed", true],
-		[{ answer: "bad" }, "completed", false],
-		[{ answer: 42 }, "failed", false],
+test("only a successful result tool takes precedence over final text", () => {
+	for (const [input, status, expected] of [
+		[{ answer: 42 }, "completed", 42],
+		[{ answer: "bad" }, "completed", undefined],
+		[{ answer: 42 }, "failed", 88],
 	] as const) {
 		const turn = begin(answerSchema);
 		for (const e of [
@@ -259,10 +259,49 @@ test("a result tool attempt takes precedence over text, including a failed attem
 		turn.accept(text('{"answer":88}', "post-tool"));
 		const [result] = turn.accept(end());
 		expect(result).toMatchObject(
-			valid
-				? { type: "result", structuredOutput: { answer: 42 } }
+			expected !== undefined
+				? { type: "result", structuredOutput: { answer: expected } }
 				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
 		);
+	}
+});
+
+test("a failed archon_submit_result leaves the final fenced answer eligible for validation", () => {
+	const secret = crypto.randomUUID();
+	for (const [body, valid] of [
+		['```json\n{"complete":true}\n```', true],
+		['```json { "complete": true } ```', true],
+		['```json\n{"complete":"true"}\n```', false],
+		["not JSON", false],
+	] as const) {
+		const turn = begin({
+			type: "object",
+			properties: { complete: { type: "boolean" } },
+			required: ["complete"],
+		});
+		turn.accept(inputStart("submit", STRUCTURED_TOOL));
+		turn.accept(called("submit", { complete: true }));
+		const update = turn.accept(
+			event("session.tool.failed", {
+				...owner,
+				id: "submit",
+				executed: false,
+				error: { type: "unknown", message: secret },
+			}),
+		);
+		turn.accept(start("final"));
+		turn.accept(text(body, "final"));
+		const result = turn.accept(end())[0];
+		if (!valid) {
+			expect(result).toMatchObject({ failure: { class: "schema_unmet" } });
+			expect(result).not.toHaveProperty("structuredOutput");
+		} else
+			expect(result).toMatchObject({ structuredOutput: { complete: true } });
+		expect(update[0]).toMatchObject({
+			status: "failed",
+			output: expect.stringContaining(STRUCTURED_TOOL),
+		});
+		expect(JSON.stringify(update)).not.toContain(secret);
 	}
 });
 
@@ -281,6 +320,21 @@ test("only the last assistant step can supply a complete JSON result", () => {
 			text: `Checking first.${body}{"answer":0}`,
 		});
 	}
+});
+
+test("missing, unparseable and schema-invalid answers give distinct safe diagnostics", () => {
+	const secret = crypto.randomUUID();
+	const evidence = new Set<string>();
+	for (const body of ["", secret, JSON.stringify({ answer: secret })]) {
+		const turn = begin(answerSchema);
+		turn.accept(text(body));
+		const result = turn.accept(end()).at(-1);
+		if (result?.type !== "result" || result.failure?.class !== "schema_unmet")
+			throw Error("Expected schema failure");
+		expect(result.failure.evidence).not.toContain(secret);
+		evidence.add(result.failure.evidence);
+	}
+	expect(evidence.size).toBe(3);
 });
 
 test("a JSON answer may span completed text blocks but cannot include unconfirmed deltas", () => {
@@ -312,6 +366,13 @@ test("text recovery rejects stale, ambiguous, incomplete and schema-invalid answ
 		'{"answer":"42"}',
 		'{"answer":42,"other":1}',
 		'Here is {"answer":42}',
+		'Here is {"answer":42} with trailing text',
+		'Example {"answer":1}\n{"answer":42}',
+		'{"answer":1}\n```json\n{"answer":42}\n```',
+		'```json\n{"answer":1}\n```\n```json\n{"answer":42}\n```',
+		'```js\n{"answer":42}\n```',
+		'```json\n{"answer":42}',
+		'Review complete.\n[{"answer":42}',
 		'{"answer":42}{}',
 		'{"answer":',
 		"null",

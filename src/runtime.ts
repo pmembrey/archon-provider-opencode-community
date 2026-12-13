@@ -300,7 +300,7 @@ export async function* streamSession(
 	metadata?: SessionPromptInput["metadata"],
 	serviceExit?: AbortSignal,
 	releaseOnAbort?: () => Promise<void>,
-	bindSession?: (sessionID: string) => void,
+	bindSession?: Awaited<ReturnType<typeof prepareConfig>>["bindSession"],
 ): AsyncGenerator<MessageChunk> {
 	const { cwd, options, resumeSessionId } = args;
 	const ownTurnToken =
@@ -405,7 +405,7 @@ export async function* streamSession(
 			{ signal },
 		);
 		const sessionID = session.id;
-		bindSession?.(sessionID);
+		const resultFeedback = bindSession?.(sessionID);
 		yield { type: "session", sessionId: sessionID };
 		signal.throwIfAborted();
 		if (resumed) {
@@ -446,7 +446,14 @@ export async function* streamSession(
 			{ sessionID, text: args.prompt, delivery: "queue", metadata },
 			{ signal },
 		);
-		observed = new ObservedTurn(sessionID, inbox.id, validate, ownTurnToken);
+		observed = new ObservedTurn(
+			sessionID,
+			inbox.id,
+			validate,
+			ownTurnToken,
+			undefined,
+			resultFeedback,
+		);
 		steering = new Steering(client, sessionID, metadata);
 		inputs = turnInputs(events, options.turnMessages, sessionID, inbox.id);
 		while (!observed.done) {

@@ -500,11 +500,12 @@ type Block = Extract<
 	MessageChunk,
 	{ type: "agent_message_chunk" | "agent_thought_chunk" }
 >;
+
 // Accept only the whole answer. Extracting a substring could select an example
 // from prose or hide a second, conflicting answer.
 function parseFinalAnswer(blocks: string[]): Tool["input"] {
 	const text = blocks.join("").trim();
-	const fence = /^```(?:json)?[ \t]*\r?\n([\s\S]*)\r?\n```$/i.exec(text);
+	const fence = /^```(?:json)?([\s\S]*)```$/i.exec(text);
 	try {
 		const value = JSON.parse(fence?.[1] ?? text);
 		return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -646,6 +647,10 @@ export class ObservedTurn {
 		schema?: Record<string, unknown> | ValidateFunction,
 		private readonly ownTurnToken?: string,
 		private readonly now = () => performance.now(),
+		private readonly resultFeedback?: (
+			messageID: string,
+			callID: string,
+		) => string | undefined,
 	) {
 		if (schema)
 			this.validate =
@@ -1004,12 +1009,20 @@ export class ObservedTurn {
 			typeof exit === "number" && Number.isSafeInteger(exit) ? exit : undefined;
 		if (event.type === "session.tool.failed") {
 			const { error } = event.data;
-			const output =
+			// OpenCode reports plugin exceptions as "unknown". Recover only the
+			// local validator's diagnostic, never an arbitrary backend message.
+			let output: string;
+			if (error.type === "unknown" && tool.name === STRUCTURED_TOOL) {
+				output =
+					this.resultFeedback?.(event.data.assistantMessageID, event.data.id) ??
+					`${STRUCTURED_TOOL} failed before OpenCode confirmed a result. No validation details were available.`;
+			} else if (
 				error.type === "tool.execution" ||
 				error.type === "aborted" ||
 				error.type === "permission.rejected"
-					? [error.message, content].filter(Boolean).join("\n")
-					: failureFromError(error).evidence;
+			) {
+				output = [error.message, content].filter(Boolean).join("\n");
+			} else output = failureFromError(error).evidence;
 			return closeTool(
 				tool,
 				event.data.error.type === "aborted" ? "cancelled" : "failed",
@@ -1078,7 +1091,6 @@ export class ObservedTurn {
 		this.done = true;
 		const chunks: MessageChunk[] = [];
 		let lastStep: Step | undefined;
-		let attemptedResult = false;
 		for (const step of this.steps.values()) {
 			lastStep = step;
 			// A transport failure may prevent the final block snapshot from arriving.
@@ -1087,7 +1099,6 @@ export class ObservedTurn {
 				chunks.push(block);
 			}
 			for (const tool of step.tools.values()) {
-				if (tool.name === STRUCTURED_TOOL) attemptedResult = true;
 				if (!tool.closed) {
 					chunks.push(...closeTool(tool, "cancelled"));
 					failure ??= {
@@ -1097,42 +1108,8 @@ export class ObservedTurn {
 				}
 			}
 		}
-		if (!failure && this.validate) {
-			// Failed submissions must go through the result tool's correction path.
-			// Never parse earlier commentary, reasoning, or partial stream deltas.
-			if (
-				!attemptedResult &&
-				lastStep?.answer?.length &&
-				!lastStep.tools.size &&
-				!lastStep.pending.size
-			)
-				this.structured = parseFinalAnswer(lastStep.answer);
-			let valid = false;
-			let thrown: unknown;
-			try {
-				valid = this.structured !== undefined && this.validate(this.structured);
-			} catch (cause) {
-				// A validator that throws must not leave the turn without a result.
-				thrown = cause;
-			}
-			if (thrown !== undefined) {
-				// The validator never reached a verdict, so the output is not known to
-				// be invalid; an unexpected exception must not trigger the model retry
-				// policy that schema_unmet selects.
-				failure = {
-					class: "unknown",
-					evidence: `OpenCode submitted a result that could not be validated (${thrown instanceof Error ? thrown.message : String(thrown)})`,
-				};
-			} else if (!valid) {
-				failure = {
-					class: "schema_unmet",
-					evidence:
-						this.structured === undefined
-							? "OpenCode completed without submitting a structured result"
-							: "OpenCode submitted a result that did not match the requested schema",
-				};
-			}
-		}
+		if (!failure && this.validate)
+			failure = this.checkResult(this.validate, lastStep);
 		const result: ResultChunk = {
 			type: "result",
 			sessionId: this.sessionId,
@@ -1153,5 +1130,49 @@ export class ObservedTurn {
 		}
 		chunks.push(result);
 		return chunks;
+	}
+
+	private checkResult(
+		validate: ValidateFunction,
+		lastStep: Step | undefined,
+	): ProviderFailure | undefined {
+		// A failed result call can be followed by a complete corrected answer.
+		// Only a successful submission owns the result slot.
+		const source =
+			this.structured === undefined ? "final JSON" : "result tool input";
+		if (this.structured === undefined) {
+			if (
+				!lastStep?.answer?.length ||
+				lastStep.tools.size ||
+				lastStep.pending.size
+			)
+				return {
+					class: "schema_unmet",
+					evidence:
+						"OpenCode completed without a result tool submission or a complete final answer",
+				};
+			this.structured = parseFinalAnswer(lastStep.answer);
+			if (this.structured === undefined)
+				return {
+					class: "schema_unmet",
+					evidence:
+						"OpenCode final text did not contain a single complete JSON object",
+				};
+		}
+		try {
+			if (validate(this.structured)) return undefined;
+		} catch (cause) {
+			// An exception is not a validation verdict. Do not select a schema retry.
+			return {
+				class: "unknown",
+				evidence: `OpenCode submitted a result that could not be validated (${cause instanceof Error ? cause.message : String(cause)})`,
+			};
+		}
+		// AJV paths and messages can contain arbitrary keys from the response.
+		const keyword = validate.errors?.[0]?.keyword;
+		return {
+			class: "schema_unmet",
+			evidence: `OpenCode ${source} did not match the requested schema${keyword ? ` (${keyword})` : ""}`,
+		};
 	}
 }
