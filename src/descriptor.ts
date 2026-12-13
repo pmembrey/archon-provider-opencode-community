@@ -1,3 +1,4 @@
+import { EFFORT_LADDER } from "@archon/provider-contract/effort";
 import {
 	PROVIDER_PLUGIN_PROTOCOL,
 	type ProviderPluginDescriptor,
@@ -9,6 +10,7 @@ import { modelRefPattern } from "./model";
 const configSchema = {
 	type: "object",
 	properties: {
+		modelReasoningEffort: { type: "string", enum: [...EFFORT_LADDER] },
 		model: {
 			type: "string",
 			pattern: modelRefPattern.source,
@@ -42,7 +44,7 @@ export const descriptor = {
 		stopReasonReporting: true,
 		turnCountReporting: false,
 		resolvedModelReporting: true,
-		effortControl: false,
+		effortControl: true,
 		fallbackModel: false,
 		sandbox: false,
 		settingSources: false,

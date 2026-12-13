@@ -1,3 +1,4 @@
+import { clampEffort, isEffortRung } from "@archon/provider-contract/effort";
 import {
 	ClientError,
 	type ModelRef,
@@ -26,7 +27,7 @@ function roundTrips(providerID: string, id: string): boolean {
 	}
 }
 
-export async function listChatModels(
+async function readChatModels(
 	client: OpenCodeClient,
 	cwd: string,
 	signal: AbortSignal,
@@ -55,9 +56,60 @@ export async function listChatModels(
 		)
 	)
 		throw new Error("OpenCode returned an invalid model catalog");
+
+	return data;
+}
+
+export async function listChatModels(
+	client: OpenCodeClient,
+	cwd: string,
+	signal: AbortSignal,
+) {
+	const data = await readChatModels(client, cwd, signal);
 	return {
 		models: data
 			.map((m) => ({ id: `${m.providerID}/${m.id}`, label: m.name }))
 			.sort((a, b) => a.id.localeCompare(b.id)),
 	};
+}
+
+export class EffortConfigurationError extends Error {}
+
+// Resolve against the catalog for this project and the agent's actual model.
+// OpenCode supplies each variant's provider-specific settings, headers and body.
+export async function modelWithEffort(
+	client: OpenCodeClient,
+	cwd: string,
+	model: ModelRef,
+	effort: unknown,
+	signal: AbortSignal,
+): Promise<ModelRef> {
+	if (!isEffortRung(effort))
+		throw new EffortConfigurationError("Invalid Archon effort level.");
+	const models = await readChatModels(client, cwd, signal);
+	const matches = models.filter(
+		(m) => m.providerID === model.providerID && m.id === model.id,
+	);
+	const name = `${model.providerID}/${model.id}`;
+	if (matches.length !== 1)
+		throw new EffortConfigurationError(
+			`OpenCode could not resolve a unique catalog entry for ${name} to apply effort.`,
+		);
+	const variants = matches[0].variants;
+	if (
+		!Array.isArray(variants) ||
+		variants.some((v) => typeof v?.id !== "string" || !v.id.trim())
+	)
+		throw new Error("OpenCode returned an invalid model variant catalog");
+	const ids = variants.map((v) => v.id);
+	if (new Set(ids).size !== ids.length)
+		throw new Error("OpenCode returned duplicate model variant IDs");
+	const variant =
+		clampEffort(effort, ids.filter(isEffortRung)) ??
+		(ids.includes("thinking") ? "thinking" : undefined);
+	if (!variant)
+		throw new EffortConfigurationError(
+			`OpenCode model ${name} has no reasoning variant for Archon effort '${effort}'. Choose a model with effort variants or omit effort.`,
+		);
+	return { ...model, variant };
 }

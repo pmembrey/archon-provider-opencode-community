@@ -10,6 +10,8 @@ import { providerAssetName } from "../scripts/release";
 
 export interface CompletionRequest {
 	model: string;
+	reasoning_effort?: string;
+	thinking?: unknown;
 	messages: {
 		role: string;
 		content: unknown;

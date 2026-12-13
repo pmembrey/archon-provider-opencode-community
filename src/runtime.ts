@@ -18,6 +18,7 @@ import {
 } from "@opencode/client";
 import { prepareConfig } from "./config";
 import { compileOutputSchema, failureFromError, ObservedTurn } from "./events";
+import { EffortConfigurationError, modelWithEffort } from "./model";
 import type { SessionArgs } from "./provider";
 
 class ServiceExit extends Error {
@@ -171,7 +172,7 @@ export async function* streamSession(
 	serviceExit?: AbortSignal,
 	releaseOnAbort?: () => Promise<void>,
 ): AsyncGenerator<MessageChunk> {
-	const { cwd, options, model, resumeSessionId } = args;
+	const { cwd, options, resumeSessionId } = args;
 	const ownTurnToken =
 		typeof metadata?.archonTurn === "string" ? metadata.archonTurn : undefined;
 	const stream = new AbortController();
@@ -220,6 +221,14 @@ export async function* streamSession(
 				return;
 			}
 		}
+		const effort =
+			options.nodeConfig?.effort === undefined
+				? options.assistantConfig?.modelReasoningEffort
+				: options.nodeConfig.effort;
+		const model =
+			effort === undefined
+				? args.model
+				: await modelWithEffort(client, cwd, args.model, effort, signal);
 		if (resumeSessionId) {
 			try {
 				session = await client.session.get(
@@ -292,7 +301,8 @@ export async function* streamSession(
 				await client.session.switchAgent({ sessionID, agent }, { signal });
 			if (
 				session.model?.id !== model.id ||
-				session.model.providerID !== model.providerID
+				session.model.providerID !== model.providerID ||
+				(session.model.variant ?? "default") !== (model.variant ?? "default")
 			)
 				await client.session.switchModel({ sessionID, model }, { signal });
 		}
@@ -363,6 +373,8 @@ export async function* streamSession(
 		}
 	} catch (cause) {
 		const failure = failureFromError(cause);
+		if (cause instanceof EffortConfigurationError)
+			failure.class = "misconfigured";
 		if (serviceExit?.aborted) failure.class = "transient";
 		if (observed)
 			yield* observed
