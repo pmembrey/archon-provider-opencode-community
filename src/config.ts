@@ -10,6 +10,8 @@ import {
 } from "@archon/provider-contract";
 import type { OpenCodeClient } from "@opencode/client";
 import { STRUCTURED_TOOL } from "./constants";
+import { verifyMcp } from "./mcp";
+import { openToolBridge } from "./native-tools";
 import type { TurnSettings } from "./opencode-plugin";
 import pluginSource from "./opencode-plugin.ts" with { type: "text" };
 
@@ -203,6 +205,8 @@ export async function prepareConfig(
 	options: SendQueryOptions,
 	named?: readonly [string, AgentDefinition],
 	parentEnv: NodeJS.ProcessEnv = process.env,
+	mcp: Record<string, unknown> = {},
+	validate?: (value: unknown) => boolean,
 ) {
 	const inherited = inheritedOverlay(parentEnv.OPENCODE_CONFIG_CONTENT);
 	checkScopeFields(inherited, [
@@ -211,34 +215,71 @@ export async function prepareConfig(
 		"plugins",
 		"agents",
 		"experimental",
+		"mcp",
 	]);
 	if (isRecord(inherited.experimental))
 		checkScopeFields(inherited.experimental, ["policies", "permissions"]);
 	const token = randomUUID();
 	const agent = named && `archon-${token}`;
 	const definition = named?.[1];
-	const allowedSkills = new Set(definition?.skills ?? []);
+	const node = options.nodeConfig;
+	const allowedSkills = new Set([
+		...(node?.skills ?? []),
+		...(definition?.skills ?? []),
+	]);
+	const servers = Object.keys(mcp);
+	if (servers.length && inherited.mcp !== undefined) {
+		if (!isRecord(inherited.mcp))
+			throw Error("Invalid inline MCP configuration");
+		checkScopeFields(inherited.mcp, ["servers"]);
+		if (inherited.mcp.servers !== undefined) {
+			if (!isRecord(inherited.mcp.servers))
+				throw Error("Invalid inline MCP server list");
+			checkScopeFields(inherited.mcp.servers, servers);
+			const ambient = inherited.mcp.servers;
+			if (servers.some((name) => Object.hasOwn(ambient, name)))
+				throw Error("An inline MCP server conflicts with the workflow.");
+		}
+	}
 	for (const skill of allowedSkills) {
 		if (!skill || /[?*\\]/u.test(skill) || hasSubstitution(skill))
 			throw new Error("OpenCode agent skills must be exact native skill IDs");
 	}
-	const enabled = definition?.tools?.map(nativeTool) ?? [];
-	const disabled = definition?.disallowedTools?.map(nativeTool) ?? [];
-	for (const tool of disabled) {
-		if (hasSubstitution(tool))
-			throw new Error(
-				"An OpenCode tool permission cannot contain config substitutions",
+	const toolName = (name: string) => {
+		if (!/^[a-zA-Z0-9_.-]+$/.test(name))
+			throw Error(
+				"An OpenCode tool permission requires an exact name and cannot contain config substitutions",
 			);
-	}
+		return nativeTool(name.toLowerCase());
+	};
+	const allowed = node?.allowed_tools?.map(toolName);
+	const enabled = definition?.tools?.map(toolName) ?? [];
+	const disabled = [
+		...(node?.denied_tools ?? []),
+		...(definition?.disallowedTools ?? []),
+	].map(toolName);
+	if (
+		options.nativeTools?.some(
+			(tool) =>
+				disabled.includes(tool.name.toLowerCase()) ||
+				(allowed && !allowed.includes(tool.name.toLowerCase())),
+		)
+	)
+		throw Error(
+			"A declared Archon tool conflicts with this node's tool restrictions.",
+		);
 	const system =
 		options.systemPrompt === undefined
 			? options.appendSystemPrompt
 			: systemPromptText(options.systemPrompt);
 	const settings: TurnSettings = {
 		token,
+		allowed,
+		disabled,
 		tool: STRUCTURED_TOOL,
 		schema: options.outputFormat?.schema,
 		system,
+		replaceSystem: options.systemPrompt !== undefined,
 		...(agent && definition
 			? {
 					agent: {
@@ -254,8 +295,28 @@ export async function prepareConfig(
 	const directory = await mkdtemp(
 		join(await realpath(tmpdir()), "archon-opencode-"),
 	);
-	const cleanup = () => rm(directory, { recursive: true, force: true });
+	let bridge: ReturnType<typeof openToolBridge> | undefined;
+	const cleanup = async () => {
+		try {
+			await bridge?.close();
+		} finally {
+			await rm(directory, { recursive: true, force: true });
+		}
+	};
 	try {
+		const checkResult = node?.nodeId && settings.schema ? validate : undefined;
+		if (options.nativeTools?.length || checkResult) {
+			bridge = openToolBridge(
+				directory,
+				options.nativeTools ?? [],
+				options.abortSignal,
+				node?.agents && Object.keys(node.agents).length > 1
+					? named?.[0]
+					: undefined,
+				checkResult,
+			);
+			settings.native = bridge.settings;
+		}
 		// JSON config interpolates {env:...} and {file:...}. Keep turn-provided schema
 		// and instructions in a private data file so OpenCode cannot expand literals.
 		const settingsFile = join(directory, "turn.json");
@@ -297,6 +358,11 @@ export async function prepareConfig(
 				resource: "*",
 				effect: "deny",
 			})),
+			...servers.map((resource) => ({
+				action: "mcp.use",
+				resource,
+				effect: "allow",
+			})),
 			...Array.from(allowedSkills, (resource) => ({
 				action: "skill.use",
 				resource,
@@ -330,6 +396,7 @@ export async function prepareConfig(
 		// of spreading back, keeping its entries out of the active tool rules.
 		const overlay = {
 			...inherited,
+			...(servers.length ? { mcp: { servers: mcp } } : {}),
 			...(Array.isArray(inherited.permissions) ? { permissions } : {}),
 			...(Array.isArray(experimental.policies) ||
 			Array.isArray(experimental.permissions)
@@ -353,6 +420,7 @@ export async function prepareConfig(
 			env: { ...parentEnv, OPENCODE_CONFIG_CONTENT: JSON.stringify(overlay) },
 			metadata: { archonTurn: token },
 			cleanup,
+			bindSession: bridge?.bindSession,
 			async verifyScope(
 				client: OpenCodeClient,
 				cwd: string,
@@ -360,20 +428,19 @@ export async function prepareConfig(
 			) {
 				const input = { location: { directory: cwd } };
 				await waitForScopePlugin(client, cwd, directory, signal);
-				const [skills, mcp] = await Promise.all([
+				const [skills] = await Promise.all([
 					client.skill.list(input, { signal }),
-					client.mcp.list(input, { signal }),
+					verifyMcp(client, cwd, servers, signal),
 				]);
 				if (
+					!Array.isArray(skills.data) ||
 					skills.data.length !== allowedSkills.size ||
+					new Set(skills.data.map((skill) => skill.id)).size !==
+						allowedSkills.size ||
 					skills.data.some((skill) => !allowedSkills.has(skill.id))
 				)
 					throw new Error(
 						"OpenCode could not resolve the exact agent skill set. Verify the native skill IDs and skill.use policy.",
-					);
-				if (mcp.data.length)
-					throw new Error(
-						"OpenCode native policy permits undeclared workflow capabilities. Check plugin.use, skill.use and mcp.use policies.",
 					);
 			},
 		};

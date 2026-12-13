@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { request } from "node:http";
 import * as zlib from "node:zlib";
 import type { Plugin } from "@opencode/plugin";
 
@@ -10,6 +11,19 @@ export interface TurnSettings {
 	tool: string;
 	schema?: Record<string, unknown>;
 	system?: string;
+	replaceSystem?: boolean;
+	allowed?: string[];
+	disabled?: string[];
+	native?: {
+		socket: string;
+		checkResult: boolean;
+		secret: string;
+		definitions: {
+			name: string;
+			description: string;
+			input: Record<string, unknown>;
+		}[];
+	};
 	agent?: {
 		id: string;
 		description: string;
@@ -21,12 +35,14 @@ export interface TurnSettings {
 
 type TurnState = {
 	submitted: boolean;
+	correcting?: boolean;
 	transport: "pending" | "enforced" | "unsupported";
 };
 
 type QueuedPrompt = {
 	messageID: string;
 	tagged: boolean;
+	steering: boolean;
 };
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -259,6 +275,45 @@ async function encodeRequestBody(
 	}
 }
 
+function invokeTool(
+	bridge: NonNullable<TurnSettings["native"]>,
+	call: object,
+	signal: AbortSignal,
+) {
+	return new Promise<string>((resolve, reject) => {
+		const req = request(
+			{
+				socketPath: bridge.socket,
+				method: "POST",
+				signal,
+				headers: {
+					authorization: `Bearer ${bridge.secret}`,
+					"content-type": "application/json",
+				},
+			},
+			(res) => {
+				let content = "";
+				res.setEncoding("utf8");
+				res.on("data", (part) => {
+					content += part;
+				});
+				res.once("error", reject);
+				res.once("end", () =>
+					res.statusCode === 200
+						? resolve(content)
+						: reject(
+								Error(
+									res.statusCode === 422 ? content : "Archon tool call failed",
+								),
+							),
+				);
+			},
+		);
+		req.once("error", reject);
+		req.end(JSON.stringify(call));
+	});
+}
+
 export default {
 	id: "archon.workflow-turn",
 	async setup(ctx) {
@@ -271,8 +326,53 @@ export default {
 		// when its message appears in a request context.
 		const turns = new Map<string, TurnState>();
 		const queued = new Map<string, QueuedPrompt[]>();
-		if (settings.agent) {
-			const { id, description, prompt, enabled, disabled } = settings.agent;
+		const allowed = settings.allowed && new Set(settings.allowed);
+		const disabled = new Set(settings.disabled ?? settings.agent?.disabled);
+		const permitted = (name: string) =>
+			!disabled.has(name.toLowerCase()) &&
+			(!allowed || allowed.has(name.toLowerCase()));
+		const native = settings.native;
+		if (native) {
+			await ctx.tool.transform((editor) => {
+				for (const { name, input, description } of native.definitions) {
+					if (editor.get(name))
+						throw Error("Archon tool conflicts with an OpenCode tool");
+					editor.add({
+						name,
+						description,
+						input,
+						options: { codemode: false },
+						execute: async (args, context) => {
+							const state = turns.get(context.sessionID);
+							if (
+								!state ||
+								state.submitted ||
+								state.correcting ||
+								!permitted(name)
+							)
+								throw Error("Archon tool is inactive for this session");
+							const content = await invokeTool(
+								native,
+								{
+									name,
+									input: args,
+									sessionID: context.sessionID,
+									id: context.id,
+									messageID: context.messageID,
+								},
+								context.signal,
+							);
+							return { content };
+						},
+					});
+				}
+			});
+		}
+		if (settings.agent || allowed || disabled.size || native?.checkResult) {
+			const enabled = new Set([
+				...(settings.agent?.enabled ?? []),
+				...(allowed ?? []),
+			]);
 			// V1 toggles only the named tools. Promote an explicitly enabled V2 tool
 			// out of Code Mode without granting permission to execute it.
 			await ctx.tool.transform((editor) => {
@@ -281,8 +381,19 @@ export default {
 						const { pinned: _pinned, ...options } = tool.options ?? {};
 						tool.options = { ...options, codemode: false };
 					});
-				for (const name of disabled) editor.remove(name);
+				for (const tool of editor.list())
+					if (!permitted(tool.id)) editor.remove(tool.id);
 			});
+			await ctx.tool.hook("execute.before", (event) => {
+				if (
+					(turns.get(event.sessionID)?.correcting || !permitted(event.tool)) &&
+					!(settings.schema && event.tool === settings.tool)
+				)
+					throw Error("Tool denied by workflow scope");
+			});
+		}
+		if (settings.agent) {
+			const { id, description, prompt } = settings.agent;
 			await ctx.agent.transform((editor) =>
 				editor.update(id, (agent) => {
 					agent.description = description;
@@ -305,6 +416,7 @@ export default {
 			pending.push({
 				messageID: String(event.messageID),
 				tagged: event.metadata?.archonTurn === settings.token,
+				steering: event.metadata?.archonSteer === true,
 			});
 		});
 		const schema = settings.schema;
@@ -316,7 +428,7 @@ export default {
 						"Submit the final result after completing the requested work. Its arguments must satisfy the supplied JSON Schema.",
 					options: { codemode: false },
 					input: schema,
-					execute: async (_input, context) => {
+					execute: async (input, context) => {
 						const state = turns.get(context.sessionID);
 						if (!state || state.submitted)
 							throw new Error("Result tool is inactive for this session");
@@ -326,7 +438,34 @@ export default {
 								"OpenCode driver did not use a supported structured-output transport",
 							);
 						}
+						// Reserve the slot before awaiting validation. A second submission in
+						// the same model step must never race the first.
 						state.submitted = true;
+						if (native?.checkResult) {
+							const verdict = await invokeTool(
+								native,
+								{
+									name: settings.tool,
+									input,
+									sessionID: context.sessionID,
+									id: context.id,
+									messageID: context.messageID,
+								},
+								context.signal,
+							);
+							if (verdict === "invalid" && !state.correcting) {
+								state.correcting = true;
+								state.submitted = false;
+								state.transport = "pending";
+								throw Error(
+									"The result failed schema validation. Correct it once using only the result tool.",
+								);
+							}
+							if (verdict !== "accepted")
+								throw Error(
+									"The corrected result did not pass schema validation.",
+								);
+						}
 						return { content: "Result submitted. The work is complete." };
 					},
 				}),
@@ -352,6 +491,12 @@ export default {
 					const remaining = pending.filter((entry) => !consumed.has(entry));
 					if (remaining.length) queued.set(event.sessionID, remaining);
 					else queued.delete(event.sessionID);
+					let active = turns.has(event.sessionID);
+					for (const { entry } of delivered) {
+						if (entry.tagged && entry.steering && !active)
+							throw new Error("Steering requires an active Archon turn");
+						active = entry.tagged;
+					}
 					const last = delivered[delivered.length - 1].entry;
 					if (last.tagged) {
 						// A tagged retry can be delivered while the turn is still finishing.
@@ -360,17 +505,37 @@ export default {
 						const previous = turns.get(event.sessionID);
 						turns.set(event.sessionID, {
 							submitted: previous?.submitted ?? false,
+							correcting: previous?.correcting,
 							transport: "pending",
 						});
 					} else turns.delete(event.sessionID);
 				}
 			}
 			const state = turns.get(event.sessionID);
+			for (const name of Object.keys(event.tools)) {
+				if (!permitted(name) && !(schema && name === settings.tool))
+					delete event.tools[name];
+			}
 			if (!state) {
+				for (const tool of native?.definitions ?? [])
+					delete event.tools[tool.name];
 				// Only a registered bridge tool is ours to hide. Without a schema the
 				// bridge registers nothing, so a same-named native tool stays.
 				if (schema) delete event.tools[settings.tool];
 				return;
+			}
+			for (const tool of native?.definitions ?? []) {
+				if (
+					!state.submitted &&
+					!state.correcting &&
+					!Object.hasOwn(event.tools, tool.name)
+				)
+					throw Error("Archon tool missing from the active turn");
+			}
+			if (settings.replaceSystem) {
+				event.system.length = 0;
+				if (settings.agent)
+					event.system.push({ type: "text", text: settings.agent.prompt });
 			}
 			if (settings.system)
 				event.system.push({ type: "text", text: settings.system });
@@ -392,6 +557,14 @@ export default {
 					throw new Error(
 						"OpenCode did not make the required result tool available",
 					);
+				if (state.correcting) {
+					event.tools = { [settings.tool]: event.tools[settings.tool] };
+					event.system.push({
+						type: "text",
+						text: "Correct the previous result to satisfy the schema. Do not repeat the work.",
+					});
+					return;
+				}
 				event.system.push({
 					type: "text",
 					text: `Use ordinary tools as needed, then call ${settings.tool} exactly once with the final answer.`,

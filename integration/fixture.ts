@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { gunzipSync } from "node:zlib";
-import { connectProvider } from "@archon/provider-contract/plugin";
+import {
+	connectProvider,
+	type ProviderLog,
+} from "@archon/provider-contract/plugin";
 import { providerAssetName } from "../scripts/release";
 
 export interface CompletionRequest {
@@ -33,7 +36,7 @@ export interface Fixture {
 	env: NodeJS.ProcessEnv;
 	/** The OpenCode executable the service under test runs, as an absolute path. */
 	cli: string;
-	connect(): Promise<{
+	connect(onLog?: (record: ProviderLog) => void): Promise<{
 		client: Awaited<ReturnType<typeof connectProvider>>;
 		close: () => Promise<void>;
 	}>;
@@ -208,7 +211,7 @@ export async function withFixture<RequestBody = CompletionRequest>(
 			FIXTURE_MODEL_KEY: "fixture-only",
 			...extraEnv,
 		};
-		async function connect() {
+		async function connect(onLog?: (record: ProviderLog) => void) {
 			const child = spawn(binary, [], {
 				cwd,
 				env,
@@ -241,10 +244,13 @@ export async function withFixture<RequestBody = CompletionRequest>(
 				}
 			}
 			closers.add(close);
-			client = await connectProvider({
-				readable: Readable.toWeb(child.stdout),
-				writable: Writable.toWeb(child.stdin),
-			});
+			client = await connectProvider(
+				{
+					readable: Readable.toWeb(child.stdout),
+					writable: Writable.toWeb(child.stdin),
+				},
+				{ onLog },
+			);
 			return { client, close };
 		}
 		await Promise.all([mkdir(cwd), mkdir(config, { recursive: true })]);

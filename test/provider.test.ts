@@ -27,7 +27,7 @@ test("manifest and wire descriptor agree on the provider ID and protocol", () =>
 	expect(descriptor.id).toBe(manifest.name);
 	expect(manifest.executable).toBe(`archon-provider-${descriptor.id}`);
 	expect(descriptor.protocol).toBe(6);
-	expect(descriptor.capabilities.toolRestrictions).toBe(false);
+	expect(descriptor.capabilities.toolRestrictions).toBe(true);
 });
 
 test("assistant model and named agent overrides retain native slash-containing IDs", async () => {
@@ -69,7 +69,7 @@ test("invalid model and unsupported capabilities fail before dispatch", async ()
 		{ model: "/model" },
 		{ model: "provider/ " },
 		{ model: "missing-backend" },
-		{ model: "foo/bar", nodeConfig: { skills: ["ambient"] } },
+		{ model: "foo/bar", nodeConfig: { plugins: ["ambient"] } },
 		{
 			model: "foo/bar",
 			execContext: { kind: "container" as const, containerId: "c" },
@@ -82,6 +82,109 @@ test("invalid model and unsupported capabilities fail before dispatch", async ()
 		]);
 	}
 	expect(calls).toBe(0);
+});
+
+test("malformed workflow scope and group continuations stop before dispatch", async () => {
+	let calls = 0;
+	const runner: SessionRunner = async function* () {
+		calls++;
+		yield { type: "result" };
+	};
+	for (const nodeConfig of [
+		{ plugins: false },
+		{ allowed_tools: null },
+		{ denied_tools: "read" },
+		{ skills: "setup" },
+		{ mcp: 3 },
+		{ agents: [] },
+		{ agents: { one: { ...agent(), plugins: ["ambient"] } } },
+	]) {
+		expect(
+			(
+				await collect(runner, {
+					model: "local/test",
+					nodeConfig,
+				} as SendQueryOptions)
+			).at(-2),
+		).toMatchObject({ failure: { class: "misconfigured" } });
+	}
+	const nodeConfig = { nodeId: "node", agents: { one: agent(), two: agent() } };
+	for (const raw of [
+		{ one: "a", other: "b" },
+		{ one: "a", two: "a" },
+		{ one: "a", two: false },
+		{ one: "a" },
+	]) {
+		const id = `ocg1.${Buffer.from(JSON.stringify(raw)).toString("base64url")}`;
+		expect(
+			(await collect(runner, { model: "local/test", nodeConfig }, id)).at(-2),
+		).toMatchObject({ failure: { class: "misconfigured" } });
+	}
+	expect(calls).toBe(0);
+});
+
+test("strict output requires a root object with complete nested schemas before model work", async () => {
+	const object = {
+		type: "object",
+		properties: { flag: { type: "boolean" } },
+		required: ["flag"],
+	};
+	let calls = 0;
+	const runner: SessionRunner = async function* () {
+		calls++;
+		yield { type: "result" };
+	};
+	for (const schema of [
+		{ type: "array", items: object },
+		{ ...object, additionalProperties: "false" },
+		{ ...object, $async: true },
+		{
+			type: "object",
+			properties: { nested: { ...object, required: [] } },
+			required: ["nested"],
+		},
+	]) {
+		const result = (
+			await collect(runner, {
+				model: "local/test",
+				outputFormat: { type: "json_schema", schema },
+			})
+		).at(-2);
+		expect(result).toMatchObject({ failure: { class: "misconfigured" } });
+	}
+	expect(calls).toBe(0);
+});
+
+test("a constraint on the combined answer runs after both member schemas pass", async () => {
+	const member = {
+		type: "object",
+		properties: { answer: { type: "string" } },
+		required: ["answer"],
+	};
+	const schema = {
+		type: "object",
+		properties: { one: member, two: member },
+		required: ["one", "two"],
+		maxProperties: 1,
+	};
+	const nodeConfig = { nodeId: "node", agents: { one: agent(), two: agent() } };
+	const runner: SessionRunner = async function* ({ agent, validate }) {
+		const structuredOutput = { answer: "valid" };
+		expect(validate?.(structuredOutput)).toBe(true);
+		yield { type: "session", sessionId: agent!.key };
+		yield { type: "result", cost: 1, structuredOutput };
+	};
+	const chunks = await collect(runner, {
+		model: "local/test",
+		nodeConfig,
+		outputFormat: { type: "json_schema", schema },
+	});
+	expect(chunks.at(-2)).toMatchObject({
+		cost: 2,
+		failure: { class: "schema_unmet" },
+	});
+	expect(chunks.at(-2)).not.toHaveProperty("structuredOutput");
+	expect(chunks.some((c) => c.type === "agent_message_chunk")).toBe(false);
 });
 
 test("multi-agent runs start concurrently and report ordered text, scoped tools, usage and keyed answers", async () => {
@@ -119,7 +222,11 @@ test("multi-agent runs start concurrently and report ordered text, scoped tools,
 		"prior",
 	);
 	expect(started).toEqual(["first", "second"]);
-	expect(chunks.filter((c) => c.type === "session")).toHaveLength(0);
+	const session = chunks.find((c) => c.type === "session");
+	expect(session?.sessionId).toStartWith("ocg1.");
+	expect(chunks.filter((c) => c.type === "agent_thought_chunk")).toHaveLength(
+		2,
+	);
 	expect(
 		chunks
 			.filter((c) => c.type === "tool_call")
@@ -133,11 +240,13 @@ test("multi-agent runs start concurrently and report ordered text, scoped tools,
 			.sort(),
 	).toEqual(["first:1", "second:1"]);
 	expect(chunks.find((c) => c.type === "agent_message_chunk")?.text).toBe(
-		"## first\n\n<thinking>\nthinking first\n</thinking>\n\nanswer first\n\n---\n\n## second\n\n<thinking>\nthinking second\n</thinking>\n\nanswer second",
+		"## first\n\nanswer first\n\n---\n\n## second\n\nanswer second",
 	);
 	expect(chunks.at(-2)).toEqual({
 		type: "result",
 		resumed: false,
+		sessionId: session?.sessionId,
+		text: "## first\n\nanswer first\n\n---\n\n## second\n\nanswer second",
 		tokens: { input: 2, output: 4, total: 6 },
 		cost: 1,
 		structuredOutput: { first: { name: "first" }, second: { name: "second" } },

@@ -128,3 +128,45 @@ test("effort rejects invalid levels and unusable catalog variants before choosin
 			"no reasoning variant",
 		);
 });
+
+test("model details require an unambiguous base price, context window and variant evidence", async () => {
+	const base = { input: 1, output: 0 };
+	const entry = {
+		providerID: "local",
+		id: "org/model",
+		name: "Org Model",
+		cost: [{ ...base, input: 3, tier: { type: "context", size: 12000 } }, base],
+		limit: { context: 24000 },
+		variants: [{ id: "thinking" }],
+		settings: { private: "sensitive" },
+	};
+	const read = async (patch: object) =>
+		(await catalog(Response.json({ data: [{ ...entry, ...patch }] })))
+			.models[0];
+	const details = {
+		provider: "local",
+		modelId: "org/model",
+		cost: base,
+		contextWindow: 24000,
+	};
+	expect(await read({})).toEqual({
+		id: "local/org/model",
+		label: "Org Model",
+		details: { ...details, reasoning: true },
+	});
+	expect(await read({ variants: [] })).toMatchObject({
+		details: { ...details, reasoning: false },
+	});
+	for (const patch of [
+		{ cost: [] },
+		{ cost: [entry.cost[0]] },
+		{ cost: [base, base] },
+		{ cost: [{ ...base, input: "1" }] },
+		{ cost: [{ ...base, output: -1 }] },
+		{ limit: { context: "24000" } },
+		{ limit: { context: 0 } },
+		{ variants: null },
+		{ variants: [{ id: 1 }] },
+	])
+		expect(await read(patch)).not.toHaveProperty("details");
+});

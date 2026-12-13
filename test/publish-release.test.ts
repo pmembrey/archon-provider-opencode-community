@@ -27,8 +27,7 @@ interface Scenario {
 	uploadFails?: boolean;
 	assetsFailAt?: number;
 	draftType?: "boolean" | "string";
-	duplicates?: { id: number; tag: string; draft: boolean }[];
-	releaseId?: string;
+	releasePages?: unknown[];
 }
 
 function uploads(log: string) {
@@ -69,18 +68,20 @@ async function run(scenario: Scenario) {
 				join(state, "assets.fail-at"),
 				`${scenario.assetsFailAt}\n`,
 			);
-		await writeFile(join(state, "tag"), "v1.0.0\n");
-		if (scenario.releaseId !== undefined)
-			await writeFile(join(state, "release.id"), `${scenario.releaseId}\n`);
+		// gh api --paginate --slurp wraps each REST response in an outer array.
+		// https://cli.github.com/manual/gh_api
+		// https://docs.github.com/en/rest/releases/releases#list-releases
+		const releaseRecord = { id: 42, tag_name: "v1.0.0", draft: scenario.draft };
+		await writeFile(
+			join(state, "pages.json"),
+			JSON.stringify(
+				scenario.releasePages ?? [
+					scenario.releaseExists ? [releaseRecord] : [],
+				],
+			),
+		);
 		if (scenario.draftType)
 			await writeFile(join(state, "draft-type"), `${scenario.draftType}\n`);
-		if (scenario.duplicates?.length)
-			await writeFile(
-				join(state, "duplicates"),
-				`${scenario.duplicates
-					.map((dup) => `${dup.id}\t${dup.tag}\t${dup.draft}`)
-					.join("\n")}\n`,
-			);
 		const names = Object.keys(scenario.remote);
 		await writeFile(
 			join(state, "assets.list"),
@@ -372,7 +373,10 @@ test("refuses to publish when two releases share the tag", async () => {
 		draft: false,
 		remote: { binary: "published", "checksums.txt": "old" },
 		local: { binary: "new", "checksums.txt": "new" },
-		duplicates: [{ id: 43, tag: "v1.0.0", draft: true }],
+		releasePages: [
+			[{ id: 42, tag_name: "v1.0.0", draft: false }],
+			[{ id: 43, tag_name: "v1.0.0", draft: true }],
+		],
 	});
 	expect(result.exitCode).toBe(1);
 	expect(result.stderr).toContain("multiple releases share tag v1.0.0");
@@ -382,15 +386,21 @@ test("refuses to publish when two releases share the tag", async () => {
 	expect(result.contents.binary).toBe("published");
 });
 
-for (const [label, releaseId] of [
-	["null", "null"],
-	["missing", ""],
+for (const [label, id] of [
+	["null", null],
+	["missing", undefined],
+	["numeric string", "42"],
+	["boolean", true],
+	["zero", 0],
+	["negative", -3],
+	["fractional", 3.5],
+	["unsafe integer", Number.MAX_SAFE_INTEGER + 1],
 ] as const) {
-	test(`refuses to create when the only matching release has a ${label} ID`, async () => {
+	test(`rejects invalid release ID (${label})`, async () => {
 		const result = await run({
 			releaseExists: true,
 			draft: true,
-			releaseId,
+			releasePages: [[{ id, tag_name: "v1.0.0", draft: true }]],
 			remote: { binary: "linux" },
 			local: { binary: "linux" },
 		});
@@ -399,5 +409,92 @@ for (const [label, releaseId] of [
 		expect(mutations(result.log)).toEqual([]);
 		expect(result.log).not.toContain("create v1.0.0");
 		expect(result.draft).toBe("true");
+	});
+}
+
+test("creates only when the requested tag is absent across all pages", async () => {
+	const result = await run({
+		releaseExists: false,
+		draft: false,
+		remote: {},
+		local: { binary: "linux" },
+		releasePages: [[{ id: 41, tag_name: "v0.9.0", draft: true }]],
+	});
+	expect(result.exitCode).toBe(0);
+	expect(mutations(result.log)).toHaveLength(1);
+	expect(result.log).toContain("--verify-tag");
+	expect(result.contents.binary).toBe("linux");
+});
+
+test("reads the matching ID from a later page before retrying", async () => {
+	const result = await run({
+		releaseExists: true,
+		draft: false,
+		remote: { binary: "linux" },
+		local: { binary: "linux" },
+		releasePages: [
+			[{ id: 41, tag_name: "v0.9.0", draft: true }],
+			[{ id: 55, tag_name: "v1.0.0", draft: false }],
+		],
+	});
+	expect(result.exitCode).toBe(0);
+	expect(result.log).toContain("releases/55");
+	expect(mutations(result.log)).toEqual([]);
+});
+
+for (const releasePages of [
+	[],
+	[null],
+	[{}],
+	[[{ id: 42, tag_name: false }]],
+]) {
+	test(`rejects malformed release pages ${JSON.stringify(releasePages)}`, async () => {
+		const result = await run({
+			releaseExists: false,
+			draft: false,
+			remote: {},
+			local: { binary: "linux" },
+			releasePages,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(mutations(result.log)).toEqual([]);
+	});
+}
+
+const invalidEntries: [string, Partial<Scenario>][] = [
+	["hidden file", { local: { ".secret": "private" } }],
+	["hidden directory", { localDirs: ["..hidden"] }],
+	["hidden broken symlink", { localLinks: { ".bad": "missing" } }],
+	["symlink to a regular file", { localLinks: { link: "binary" } }],
+	["line break", { local: { "bad\nname": "invalid" } }],
+	["CLI asset label", { local: { "bad#name": "invalid" } }],
+	["glob pattern", { local: { "bad*name": "invalid" } }],
+];
+for (const [label, entries] of invalidEntries) {
+	test(`rejects ${label} before looking up the release`, async () => {
+		const result = await run({
+			releaseExists: false,
+			draft: false,
+			remote: {},
+			...entries,
+			local: { binary: "linux", ...entries.local },
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("unexpected entry");
+		expect(result.log).toBe("");
+	});
+}
+
+for (const draft of [false, true]) {
+	test(`inventory failure stops all mutations (draft=${draft})`, async () => {
+		const result = await run({
+			releaseExists: true,
+			draft,
+			remote: {},
+			local: { binary: "linux" },
+			assetsFailAt: 1,
+		});
+		expect(result.exitCode).toBe(1);
+		expect(mutations(result.log)).toEqual([]);
 	});
 }

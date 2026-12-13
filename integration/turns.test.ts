@@ -255,7 +255,7 @@ test(
 				);
 				expect(result(chunks)).toMatchObject({
 					text: "reviewed",
-					resolvedModel: { id: "alternate" },
+					resolvedModel: { id: "fixture/alternate" },
 				});
 				expect(requests).toHaveLength(1);
 				const [req] = requests;
@@ -316,8 +316,11 @@ test(
 					}),
 				);
 				expect(result(chunks)).not.toHaveProperty("failure");
-				expect(chunks.some((c) => c.type === "session")).toBe(false);
-				expect(result(chunks)).not.toHaveProperty("sessionId");
+				const id = result(chunks).sessionId;
+				if (!id) throw Error("Missing group session ID");
+				expect(chunks.filter((c) => c.type === "session")).toEqual([
+					{ type: "session", sessionId: id },
+				]);
 				const messages = chunks
 					.flatMap((c) => (c.type === "agent_message_chunk" ? [c.text] : []))
 					.join("");

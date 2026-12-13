@@ -6,8 +6,7 @@ set -eu
 # aborts the retry without changing the public release.
 #
 # The release state is established with an authenticated API lookup before any
-# mutation. Only a 404 may create a release; a transport, authorization,
-# rate-limit, or malformed response stops the script instead of guessing.
+# mutation. Only a successful list with no matching tag permits creation.
 #
 # Usage: scripts/publish-release.sh <tag> <release-dir>
 tag=${1:?Usage: scripts/publish-release.sh <tag> <release-dir>}
@@ -19,42 +18,52 @@ fail() {
 	exit 1
 }
 
-[ -d "$release" ] || fail "release directory not found: $release"
+[ -d "$release" ] && [ ! -L "$release" ] || fail "invalid release directory: $release"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-# The intended assets are decided once, before any release work. A directory or
-# socket in the release directory is a build error, not an asset to publish.
+# Use one inventory for every path. Only plain build filenames are safe for
+# line-based comparisons, gh upload (name#label) and gh download (--pattern).
+# GitHub can also rename leading/trailing periods on upload.
+# https://docs.github.com/en/rest/releases/assets#upload-a-release-asset
 intended="$tmp/intended.txt"
 : > "$intended"
-for entry in "$release"/*; do
+for entry in "$release"/* "$release"/.[!.]* "$release"/..?*; do
 	[ -e "$entry" ] || [ -L "$entry" ] || continue
-	[ -f "$entry" ] || fail "unexpected entry in $release: $(basename "$entry")"
-	printf '%s\n' "$(basename "$entry")" >> "$intended"
+	name=${entry##*/}
+	[ -f "$entry" ] && [ ! -L "$entry" ] || fail "unexpected entry in $release: $name"
+	case "$name" in
+		.* | *. | -* | *[!a-zA-Z0-9._-]*) fail "unexpected entry in $release: $name" ;;
+	esac
+	printf '%s\n' "$name" >> "$intended"
 done
 [ -s "$intended" ] || fail "no assets in $release"
 sort "$intended" > "$tmp/intended.sorted"
 
-# 1. List releases including drafts. The release-by-tag endpoint returns 404
-# for a draft, so it cannot distinguish a draft from a missing release. An
-# empty, successful list is the only confirmed absence; a failed list stops.
-if ! "$gh" api --paginate "repos/{owner}/{repo}/releases?per_page=100" \
-	--jq '.[] | [.id, .tag_name, (.draft | tostring)] | @tsv' > "$tmp/releases.tsv" 2> "$tmp/lookup.err"; then
-	if [ -s "$tmp/lookup.err" ]; then
-		cat "$tmp/lookup.err" >&2
-	fi
+# 1. The list includes drafts with push access. Count matches across all
+# pages before converting the selected ID to text (JSON "42" is not 42).
+# https://docs.github.com/en/rest/releases/releases#list-releases
+# https://cli.github.com/manual/gh_api
+if ! "$gh" api --paginate --slurp "repos/{owner}/{repo}/releases?per_page=100" > "$tmp/releases.json"; then
 	fail "cannot list releases to determine the state of $tag"
 fi
-matches=$(TAG="$tag" awk -F '\t' '$2 == ENVIRON["TAG"]' "$tmp/releases.tsv")
-matches_count=$(printf '%s\n' "$matches" | grep -c . || true)
-if [ "$matches_count" -gt 1 ]; then
-	# gh release upload/edit resolve a tag again and can pick the other release.
-	# With two releases on one tag no choice is safe, so stop before any mutation.
-	described=$(printf '%s\n' "$matches" | awk -F '\t' '{ printf "%s%s (draft=%s)", separator, $1, $3; separator = ", " }')
-	fail "multiple releases share tag $tag: $described; refusing to guess which one to publish"
+if ! release_id=$(jq -ers --arg tag "$tag" '
+	if length != 1 or (.[0] | type) != "array" or (.[0] | length) == 0
+		or any(.[0][]; type != "array")
+		or any(.[0][][]; (.tag_name | type) != "string" or .tag_name == "")
+	then error("malformed release list") else . end
+	| [.[0][][] | select(.tag_name == $tag)]
+	| if length == 0 then "absent"
+	  elif length > 1 then error("multiple releases share tag \($tag): \(map(.id))")
+	  else .[0].id
+		| if type == "number" and . > 0 and . <= 9007199254740991 and . == floor then floor
+		  else error("release for tag \($tag) has no usable ID") end
+	  end
+' "$tmp/releases.json"); then
+	fail "cannot resolve a unique release for $tag"
 fi
-if [ "$matches_count" -eq 0 ]; then
+if [ "$release_id" = absent ]; then
 	# --verify-tag refuses to create the tag from a branch. Use the validated
 	# file list rather than the glob so every uploaded path was checked.
 	set -- "$tag"
@@ -64,14 +73,6 @@ if [ "$matches_count" -eq 0 ]; then
 	"$gh" release create "$@" --verify-tag --generate-notes --title "$tag"
 	exit 0
 fi
-# Exactly one release. A match whose ID is missing, null, or not a positive
-# number is not evidence of absence and must not fall through to create.
-release_id=$(printf '%s\n' "$matches" | awk -F '\t' 'NF { print $1; exit }')
-case "$release_id" in
-	'' | 0 | *[!0-9]*)
-		fail "release for tag $tag has no usable ID ('$release_id'); refusing to publish"
-		;;
-esac
 
 # 2. The draft flag decides which publication path runs. jq validates the JSON
 # type before the value is converted to shell text: the string "false" must not

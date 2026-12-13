@@ -17,9 +17,11 @@ import {
 	type SessionPromptInput,
 } from "@opencode/client";
 import { prepareConfig } from "./config";
+import { requireSupportedRuntime } from "./diagnose";
 import { compileOutputSchema, failureFromError, ObservedTurn } from "./events";
 import { EffortConfigurationError, modelWithEffort } from "./model";
 import type { SessionArgs } from "./provider";
+import { Steering, turnInputs } from "./steering";
 
 class ServiceExit extends Error {
 	constructor(
@@ -37,6 +39,33 @@ function startupRetryReason(cause: unknown): string | undefined {
 	if (!(cause instanceof ServiceExit)) return undefined;
 	if (cause.code === null || cause.code === 0) return undefined;
 	return cause.message;
+}
+
+function serviceAddress(line: string): URL {
+	// Both parsers can quote the input in exceptions. Startup output can
+	// include native configuration diagnostics and credential values.
+	try {
+		const address: unknown = JSON.parse(line);
+		if (
+			address &&
+			typeof address === "object" &&
+			"url" in address &&
+			typeof address.url === "string"
+		) {
+			const url = new URL(address.url);
+			if (
+				url.protocol === "http:" &&
+				url.hostname === "127.0.0.1" &&
+				url.port &&
+				!url.username &&
+				!url.password
+			)
+				return url;
+		}
+	} catch {
+		// Use the same local diagnostic for malformed and unsafe addresses.
+	}
+	throw new Error("OpenCode returned an invalid loopback service address");
 }
 
 async function openService(
@@ -86,28 +115,16 @@ async function openService(
 	const output = createInterface({ input: child.stdout });
 	try {
 		const [line] = await once(output, "line", { signal: startup });
-		const address: unknown = JSON.parse(line);
-		if (
-			!address ||
-			typeof address !== "object" ||
-			!("url" in address) ||
-			typeof address.url !== "string"
-		)
-			throw new Error("OpenCode did not publish its stdio service address");
-		const url = new URL(address.url);
-		if (
-			url.protocol !== "http:" ||
-			url.hostname !== "127.0.0.1" ||
-			!url.port ||
-			url.username ||
-			url.password
-		)
-			throw new Error("OpenCode returned an invalid loopback service address");
+		const url = serviceAddress(line);
 		const auth = Buffer.from(`opencode:${password}`).toString("base64");
 		const client = OpenCode.make({
 			baseUrl: url.origin,
 			headers: { authorization: `Basic ${auth}` },
 		});
+		// Check the authenticated process we will actually use, both on discovery
+		// and on every turn. A separate PATH probe could identify a different binary.
+		const info = await client.server.info({ signal: startup });
+		requireSupportedRuntime(info?.version);
 		return { client, close, exited: ended.signal };
 	} catch (cause) {
 		const failure = startup.aborted ? startup.reason : cause;
@@ -164,6 +181,115 @@ function failed(failure: ProviderFailure): ResultChunk {
 	return { type: "result", isError: true, errors: [failure.evidence], failure };
 }
 
+// Validate the source before any mutation. A fork can only be published once its
+// own directory, ancestry and inbox have also been verified.
+async function checkSession(
+	session: SessionInfo,
+	cwd: string,
+	expectedID?: string,
+) {
+	if (
+		typeof session?.location?.directory !== "string" ||
+		!session.location.directory
+	)
+		throw new Error(
+			"OpenCode did not return the resumed session's working directory",
+		);
+	if (
+		typeof session.id !== "string" ||
+		!session.id ||
+		(expectedID !== undefined && session.id !== expectedID)
+	)
+		throw new Error("OpenCode returned an unexpected session ID");
+	const [sessionDirectory, requestedDirectory] = await Promise.all([
+		realpath(session.location.directory),
+		realpath(cwd),
+	]);
+	if (sessionDirectory !== requestedDirectory)
+		throw new Error(
+			"OpenCode session belongs to a different working directory",
+		);
+	const time = session.time;
+	if (
+		!time ||
+		typeof time !== "object" ||
+		Array.isArray(time) ||
+		[time.busy, time.idle].some(
+			(n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0),
+		)
+	)
+		throw new Error("OpenCode returned invalid execution timestamps");
+	if (
+		time.busy !== undefined &&
+		(time.idle === undefined || time.busy > time.idle)
+	)
+		throw new Error("OpenCode session has an unfinished execution");
+}
+
+async function restoreSession(
+	client: OpenCodeClient,
+	cwd: string,
+	sessionID: string,
+	fork: boolean | undefined,
+	signal: AbortSignal,
+) {
+	let source: SessionInfo;
+	try {
+		source = await client.session.get({ sessionID }, { signal });
+	} catch (error) {
+		if (isSessionNotFoundError(error) && error.sessionID === sessionID)
+			return undefined;
+		throw error;
+	}
+	await checkSession(source, cwd, sessionID);
+	// Ordinary resumes join the native queue. An explicit owner continuation
+	// or a fork needs a clean boundary without another prompt ahead of it.
+	if (fork === undefined) return source;
+	const pending = await client.session.inbox.list({ sessionID }, { signal });
+	if (!Array.isArray(pending) || pending.length !== 0)
+		throw new Error("OpenCode session has pending input");
+	if (!fork) return source;
+	const branch = await client.session.fork({ sessionID }, { signal });
+	await checkSession(branch, cwd);
+	if (
+		branch.id === sessionID ||
+		branch.fork?.sessionID !== sessionID ||
+		branch.fork.boundary?.type !== "through" ||
+		typeof branch.fork.boundary.messageID !== "string" ||
+		!branch.fork.boundary.messageID
+	)
+		throw new Error(
+			"OpenCode did not confirm an independent fork of this session",
+		);
+	// Probed with 2.4.3 and 2.5.1 (integration/session-lifecycle.test.ts).
+	// The fork notice is a queued synthetic steer. Leaving it there starts a
+	// separate, unscoped model request ahead of the workflow's own prompt.
+	const target = { sessionID: branch.id };
+	const items = await client.session.inbox.list(target, { signal });
+	const notice = items?.[0];
+	if (
+		!Array.isArray(items) ||
+		items.length !== 1 ||
+		notice?.type !== "synthetic" ||
+		notice.sessionID !== branch.id ||
+		notice.delivery !== "steer" ||
+		notice.id !== `msg_fork_notice_${branch.id}`
+	)
+		throw new Error("OpenCode fork did not contain the expected fork notice");
+	await client.session.inbox.cancel(
+		{ ...target, inboxID: notice.id },
+		{ signal },
+	);
+	const remaining = await client.session.inbox.list(target, { signal });
+	if (
+		!Array.isArray(remaining) ||
+		remaining.length !== 0 ||
+		(await messageState(client, branch.id, notice.id, signal)) !== "absent"
+	)
+		throw new Error("OpenCode could not clear the fork notice");
+	return branch;
+}
+
 export async function* streamSession(
 	client: OpenCodeClient,
 	args: SessionArgs,
@@ -171,6 +297,7 @@ export async function* streamSession(
 	metadata?: SessionPromptInput["metadata"],
 	serviceExit?: AbortSignal,
 	releaseOnAbort?: () => Promise<void>,
+	bindSession?: (sessionID: string) => void,
 ): AsyncGenerator<MessageChunk> {
 	const { cwd, options, resumeSessionId } = args;
 	const ownTurnToken =
@@ -185,6 +312,13 @@ export async function* streamSession(
 	let observed: ObservedTurn | undefined;
 	let resumed: boolean | undefined;
 	let submitting = false;
+	let steering: Steering | undefined;
+	let inputs: ReturnType<typeof turnInputs> | undefined;
+	let withdrawal: ReturnType<Steering["withdraw"]> | undefined;
+	function withdraw() {
+		withdrawal ??= steering?.withdraw();
+		return withdrawal;
+	}
 	let result: ResultChunk | undefined;
 	let interruption: Promise<ProviderFailure | undefined> | undefined;
 	function interrupt() {
@@ -202,7 +336,7 @@ export async function* streamSession(
 		// Release even when the consumer is paused at a yielded chunk. Cleanup below
 		// awaits the same interruption and the caller awaits the same lease release.
 		if (releaseOnAbort)
-			void Promise.resolve(interruption)
+			void Promise.all([interruption, withdraw()])
 				.finally(releaseOnAbort)
 				.catch(() => {});
 	}
@@ -212,7 +346,8 @@ export async function* streamSession(
 		let validate: ReturnType<typeof compileOutputSchema> | undefined;
 		if (options.outputFormat) {
 			try {
-				validate = compileOutputSchema(options.outputFormat.schema);
+				validate =
+					args.validate ?? compileOutputSchema(options.outputFormat.schema);
 			} catch (cause) {
 				yield failed({
 					class: "misconfigured",
@@ -229,25 +364,28 @@ export async function* streamSession(
 			effort === undefined
 				? args.model
 				: await modelWithEffort(client, cwd, args.model, effort, signal);
-		if (resumeSessionId) {
-			try {
-				session = await client.session.get(
-					{ sessionID: resumeSessionId },
-					{ signal },
-				);
-				if (
-					typeof session?.location?.directory !== "string" ||
-					!session.location.directory
-				)
-					throw new Error(
-						"OpenCode did not return the resumed session's working directory",
-					);
-			} catch (cause) {
-				if (
-					!isSessionNotFoundError(cause) ||
-					cause.sessionID !== resumeSessionId
-				)
-					throw cause;
+		if (resumeSessionId !== undefined) {
+			session = await restoreSession(
+				client,
+				cwd,
+				resumeSessionId,
+				options.forkSession ?? (args.beforePrompt ? false : undefined),
+				signal,
+			);
+			if (session) resumed = true;
+			else {
+				// Protocol 6 owner continuations and forks require the requested
+				// history. Let Archon decide whether this call can be retried cold.
+				if (options.forkSession !== undefined || args.beforePrompt) {
+					yield {
+						...failed({
+							class: "unknown",
+							evidence: "OpenCode session was not found.",
+						}),
+						sessionNotFound: true,
+					};
+					return;
+				}
 				resumed = false;
 				yield {
 					type: "warning",
@@ -256,23 +394,6 @@ export async function* streamSession(
 						"Could not resume OpenCode session. Starting fresh conversation.",
 				};
 			}
-			if (session) {
-				const [sessionDirectory, requestedDirectory] = await Promise.all([
-					realpath(session.location.directory),
-					realpath(cwd),
-				]);
-				if (sessionDirectory !== requestedDirectory)
-					throw new Error(
-						"OpenCode session belongs to a different working directory",
-					);
-				if (
-					session.time.busy !== undefined &&
-					(session.time.idle === undefined ||
-						session.time.busy > session.time.idle)
-				)
-					throw new Error("OpenCode session has an unfinished execution");
-				resumed = true;
-			}
 		}
 		// An untitled session starts a separate native title-generation model request.
 		session ??= await client.session.create(
@@ -280,6 +401,7 @@ export async function* streamSession(
 			{ signal },
 		);
 		const sessionID = session.id;
+		bindSession?.(sessionID);
 		yield { type: "session", sessionId: sessionID };
 		signal.throwIfAborted();
 		if (resumed) {
@@ -313,14 +435,18 @@ export async function* streamSession(
 		signal.throwIfAborted();
 		if (first.done || first.value.type !== "server.connected")
 			throw new Error("OpenCode event stream failed to connect");
+		await args.beforePrompt?.();
+		signal.throwIfAborted();
 		submitting = true;
 		const inbox = await client.session.prompt(
 			{ sessionID, text: args.prompt, delivery: "queue", metadata },
 			{ signal },
 		);
 		observed = new ObservedTurn(sessionID, inbox.id, validate, ownTurnToken);
+		steering = new Steering(client, sessionID, metadata);
+		inputs = turnInputs(events, options.turnMessages, sessionID, inbox.id);
 		while (!observed.done) {
-			const event = await events.next();
+			const event = await inputs.next();
 			signal.throwIfAborted();
 			if (event.done) {
 				yield* observed
@@ -332,7 +458,14 @@ export async function* streamSession(
 					.flatMap(captureResult);
 				break;
 			}
+			if (typeof event.value === "string") {
+				const warning = await steering.send(event.value, signal);
+				if (warning) yield warning;
+				continue;
+			}
 			const chunks = observed.accept(event.value);
+			const warning = steering.observe(event.value);
+			if (warning) chunks.push(warning);
 			if (!observed.done && observed.withdrawal) {
 				// The queued prompt would otherwise sit in the inbox forever after
 				// another prompt failed, and the caller would never settle. Cancelling
@@ -385,9 +518,10 @@ export async function* streamSession(
 		signal.removeEventListener("abort", onAbort);
 		stream.abort();
 		interrupt();
-		await interruption;
+		await Promise.all([interruption, withdraw(), inputs?.return(undefined)]);
 	}
 
+	if (withdrawal && !options.abortSignal?.aborted) yield* await withdrawal;
 	const interruptFailure = await interruption;
 	if (interruptFailure && !options.abortSignal?.aborted)
 		yield {
@@ -410,6 +544,24 @@ export async function* streamSession(
 	}
 }
 
+async function messageState(
+	client: OpenCodeClient,
+	sessionID: string,
+	messageID: string,
+	signal: AbortSignal,
+): Promise<"delivered" | "absent" | "unknown"> {
+	try {
+		await client.session.message.get({ sessionID, messageID }, { signal });
+		return "delivered";
+	} catch (cause) {
+		return isMessageNotFoundError(cause) &&
+			cause.sessionID === sessionID &&
+			cause.messageID === messageID
+			? "absent"
+			: "unknown";
+	}
+}
+
 async function withdrawalOutcome(
 	client: OpenCodeClient,
 	sessionID: string,
@@ -428,21 +580,24 @@ async function withdrawalOutcome(
 	} catch {
 		inboxState = "unknown";
 	}
-	let messageState: "delivered" | "absent" | "unknown";
-	try {
-		await client.session.message.get(
-			{ sessionID, messageID: inboxID },
-			{ signal: AbortSignal.timeout(2_000) },
-		);
-		messageState = "delivered";
-	} catch (cause) {
-		messageState = isMessageNotFoundError(cause) ? "absent" : "unknown";
-	}
-	if (messageState === "delivered") return "delivered";
-	if (messageState === "unknown") return "unknown";
+	const message = await messageState(
+		client,
+		sessionID,
+		inboxID,
+		AbortSignal.timeout(2_000),
+	);
+	if (message !== "absent") return message;
 	if (inboxState === "queued") return "queued";
 	if (inboxState === "gone") return "withdrawn";
 	return "unknown";
+}
+
+function scopeFailure(cause: unknown) {
+	const failure = failureFromError(cause);
+	// Configuration and inventory mismatches require an operator change.
+	// Keep a more specific native error, e.g. authentication or transport.
+	if (failure.class === "unknown") failure.class = "misconfigured";
+	return failed(failure);
 }
 
 export async function* runSession(
@@ -450,10 +605,20 @@ export async function* runSession(
 ): AsyncGenerator<MessageChunk> {
 	const { options, cwd, agent } = args;
 	options.abortSignal?.throwIfAborted();
-	const scope = await prepareConfig(
-		options,
-		agent ? [agent.key, agent.config] : undefined,
-	);
+	let scope: Awaited<ReturnType<typeof prepareConfig>>;
+	try {
+		scope = await prepareConfig(
+			options,
+			agent ? [agent.key, agent.config] : undefined,
+			process.env,
+			args.mcp,
+			args.validate,
+		);
+	} catch (cause) {
+		options.abortSignal?.throwIfAborted();
+		yield scopeFailure(cause);
+		return;
+	}
 	let service: Awaited<ReturnType<typeof openService>> | undefined;
 	let closing: Promise<void> | undefined;
 	function release() {
@@ -486,7 +651,13 @@ export async function* runSession(
 			...(options.abortSignal ? [options.abortSignal] : []),
 		]);
 		signal.throwIfAborted();
-		await scope.verifyScope(service.client, cwd, signal);
+		try {
+			await scope.verifyScope(service.client, cwd, signal);
+		} catch (cause) {
+			signal.throwIfAborted();
+			yield scopeFailure(cause);
+			return;
+		}
 		yield* streamSession(
 			service.client,
 			args,
@@ -494,6 +665,7 @@ export async function* runSession(
 			scope.metadata,
 			service.exited,
 			release,
+			scope.bindSession,
 		);
 	} finally {
 		await release();

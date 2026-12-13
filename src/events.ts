@@ -4,9 +4,13 @@ import {
 	type ProviderFailure,
 	type ProviderStopReason,
 	type ResultChunk,
+	reportedCostUsd,
 	truncateToolOutput,
 } from "@archon/provider-contract";
 import type {
+	ModelRef,
+	SessionCompactionEnded,
+	SessionCompactionFailed,
 	SessionInboxItem,
 	SessionLogItem,
 	SessionStepEnded,
@@ -21,6 +25,7 @@ import {
 	isModelNotFoundError,
 	isProviderNotFoundError,
 	isProviderRequestError,
+	isUnauthorizedError,
 	isUnsupportedModelError,
 } from "@opencode/client";
 import Ajv, { type FormatDefinition, type ValidateFunction } from "ajv";
@@ -28,6 +33,7 @@ import Ajv2019 from "ajv/dist/2019.js";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
 import { STRUCTURED_TOOL } from "./constants";
+import { isRepresentableModel } from "./model";
 
 type Usage = Pick<ResultChunk, "tokens" | "tokensUnknown" | "cost">;
 
@@ -42,6 +48,8 @@ export function aggregateUsage(results: readonly Usage[]): Usage {
 	const measured = results.flatMap((r) => (r.tokens ? [r.tokens] : []));
 	const tokens = mergeTokenUsage(measured);
 	if (!tokens) return usage;
+	if (tokens.calls && measured.length !== results.length)
+		tokens.callsPartial = true;
 	if (
 		measured.length === results.length &&
 		measured.every((t) => t.total !== undefined)
@@ -55,24 +63,51 @@ export function aggregateUsage(results: readonly Usage[]): Usage {
 	return { ...usage, tokens };
 }
 
-function stepUsage({
-	tokens,
-	cost,
-}: SessionStepEnded["data"] | SessionStepFailed["data"]): Usage {
-	if (!tokens) return cost === undefined ? {} : { cost };
+function measuredUsage(
+	data: (
+		| SessionStepEnded
+		| SessionStepFailed
+		| SessionCompactionEnded
+		| SessionCompactionFailed
+	)["data"],
+	step?: Step,
+): Usage {
+	const cost = reportedCostUsd(data.cost);
+	const usage: Usage = cost === undefined ? {} : { cost };
+	const tokens = data.tokens;
+	if (!tokens) return usage;
 	const { input, output, reasoning, cache } = tokens;
+	if (
+		!cache ||
+		![input, output, reasoning, cache.read, cache.write].every(
+			(n) => Number.isSafeInteger(n) && n >= 0,
+		)
+	)
+		return usage;
 	const gross = input + cache.read + cache.write;
-	return {
-		...(cost === undefined ? {} : { cost }),
-		tokens: {
-			input: gross,
-			output,
-			cacheRead: cache.read,
-			cacheWrite: cache.write,
-			total: gross + output + reasoning,
-			...(cost === undefined ? {} : { cost }),
-		},
+	const total = gross + output + reasoning;
+	if (!Number.isSafeInteger(total)) return usage;
+	const counters = {
+		input: gross,
+		output: output + reasoning,
+		cacheRead: cache.read,
+		cacheWrite: cache.write,
 	};
+	// A compaction can bill multiple summary attempts in a single terminal
+	// event. Its aggregate is never evidence of a single model request.
+	// OpenCode assistantMessageID is local, not the vendor response ID.
+	usage.tokens = { ...counters, total };
+	if (cost !== undefined) usage.tokens.cost = cost;
+	if (step) {
+		const { model } = step;
+		usage.tokens.calls = [
+			{
+				...counters,
+				...(model && { provider: model.providerID, model: model.id }),
+			},
+		];
+	} else usage.tokens.callsPartial = true;
+	return usage;
 }
 
 const failureClasses = new Map<string, ProviderFailure["class"]>([
@@ -90,6 +125,7 @@ const failureClasses = new Map<string, ProviderFailure["class"]>([
 ]);
 
 function classifyError(error: object): ProviderFailure["class"] {
+	if (isUnauthorizedError(error)) return "auth";
 	if (
 		isModelNotFoundError(error) ||
 		isProviderNotFoundError(error) ||
@@ -136,17 +172,60 @@ function classifyError(error: object): ProviderFailure["class"] {
 	return "unknown";
 }
 
+const diagnostics: Record<ProviderFailure["class"], string> = {
+	auth: "OpenCode authentication failed",
+	rate_limited: "OpenCode rate limit exceeded",
+	quota_exhausted: "OpenCode provider quota exhausted",
+	budget_exceeded: "OpenCode provider budget exceeded",
+	misconfigured: "OpenCode rejected the provider configuration or request",
+	overloaded: "OpenCode provider overloaded",
+	transient: "OpenCode transport failed",
+	schema_unmet: "OpenCode result did not match the requested schema",
+	unknown: "OpenCode request failed",
+};
+
+// Neither the SDK's RPC diagnostics nor a backend's response body is safe
+// to quote, even when the credential was loaded entirely inside OpenCode.
+// Keep only known codes and numeric HTTP status, never an arbitrary type.
+function nativeDiagnostic(
+	error: object,
+	kind: ProviderFailure["class"],
+): string {
+	const codes: string[] = [];
+	if (
+		"type" in error &&
+		typeof error.type === "string" &&
+		(failureClasses.has(error.type) ||
+			error.type === "provider.timeout" ||
+			error.type === "provider.transport" ||
+			error.type === "compaction.failed")
+	)
+		codes.push(error.type);
+	if (
+		"status" in error &&
+		typeof error.status === "number" &&
+		Number.isInteger(error.status) &&
+		error.status >= 100 &&
+		error.status <= 599
+	)
+		codes.push(`HTTP ${error.status}`);
+	return diagnostics[kind] + (codes.length ? ` (${codes.join(", ")})` : "");
+}
+
 export function failureFromError(error: unknown): ProviderFailure {
 	const obj = error !== null && typeof error === "object" ? error : {};
-	let evidence =
-		typeof error === "string" && error
-			? error
-			: "OpenCode did not report an error message";
-	if ("type" in obj && typeof obj.type === "string" && obj.type)
-		evidence = obj.type;
-	if ("message" in obj && typeof obj.message === "string" && obj.message)
-		evidence = obj.message;
-	const failure: ProviderFailure = { class: classifyError(obj), evidence };
+	const kind = classifyError(obj);
+	const local =
+		error instanceof Error &&
+		!(error instanceof ClientError) &&
+		!("_tag" in error) &&
+		!("type" in error) &&
+		!("status" in error);
+	const failure: ProviderFailure = {
+		class: kind,
+		evidence:
+			local && error.message ? error.message : nativeDiagnostic(obj, kind),
+	};
 	if (
 		"retryAfterMs" in obj &&
 		typeof obj.retryAfterMs === "number" &&
@@ -399,6 +478,7 @@ function closeTool(
 	status: Extract<MessageChunk, { type: "tool_call_update" }>["status"],
 	output?: string,
 	exitCode?: number,
+	refused = false,
 ): MessageChunk[] {
 	if (tool.closed) return [];
 	tool.closed = true;
@@ -408,6 +488,7 @@ function closeTool(
 			type: "tool_call_update",
 			toolCallId: tool.id,
 			status,
+			...(refused ? { refused: true as const } : {}),
 			...(output === undefined ? {} : truncateToolOutput(output)),
 			...(exitCode === undefined ? {} : { exitCode }),
 		},
@@ -419,7 +500,8 @@ type Block = Extract<
 	{ type: "agent_message_chunk" | "agent_thought_chunk" }
 >;
 type Step = {
-	usage: Usage;
+	usage?: Usage;
+	model?: ModelRef;
 	tools: Map<string, Tool>;
 	pending: Map<string, Block>;
 };
@@ -516,6 +598,9 @@ function inboxItemInfo(
 
 export class ObservedTurn {
 	private readonly steps = new Map<string, Step>();
+	private readonly compactions: Usage[] = [];
+	private compacting?: "auto" | "manual";
+	private lastHeartbeat = -Infinity;
 	private readonly toolIds = new Set<string>();
 	private readonly seenEvents = new Set<string>();
 	private readonly childSessions = new Set<string>();
@@ -542,10 +627,19 @@ export class ObservedTurn {
 		private readonly inboxId: string,
 		schema?: Record<string, unknown> | ValidateFunction,
 		private readonly ownTurnToken?: string,
+		private readonly now = () => performance.now(),
 	) {
 		if (schema)
 			this.validate =
 				typeof schema === "function" ? schema : compileOutputSchema(schema);
+	}
+
+	// Only live activity resets the watchdog. No timer can outlive the turn.
+	private heartbeat(): MessageChunk[] {
+		const now = this.now();
+		if (now - this.lastHeartbeat < 1000) return [];
+		this.lastHeartbeat = now;
+		return [{ type: "heartbeat" }];
 	}
 
 	accept(event: V2Event | SessionLogItem): MessageChunk[] {
@@ -707,16 +801,51 @@ export class ObservedTurn {
 					". An unattended workflow cannot answer this permission prompt.",
 			});
 		}
+		// Both tested CLIs report compaction outside the normal step lifecycle.
+		// A manual compaction delivered via a foreign inbox item still fails above.
+		switch (event.type) {
+			case "session.compaction.started": {
+				const { reason } = event.data;
+				if (this.compacting || (reason !== "auto" && reason !== "manual"))
+					return [];
+				this.compacting = reason;
+				return [{ type: "compaction", phase: "started", trigger: reason }];
+			}
+			case "session.compaction.delta":
+				return this.compacting &&
+					typeof event.data.text === "string" &&
+					event.data.text
+					? this.heartbeat()
+					: [];
+			case "session.compaction.ended":
+			case "session.compaction.failed": {
+				if (!this.compacting || this.compacting !== event.data.reason)
+					return [];
+				this.compacting = undefined;
+				this.compactions.push(measuredUsage(event.data));
+				if (event.type === "session.compaction.failed") return [];
+				return [
+					{
+						type: "compaction",
+						phase: "completed",
+						trigger: event.data.reason,
+					},
+				];
+			}
+		}
 		if (event.type === "session.step.started") {
 			const { assistantMessageID, model } = event.data;
-			this.model = model.id;
+			if (this.steps.has(assistantMessageID)) return [];
+			const identity = isRepresentableModel(model) ? model : undefined;
+			this.model = identity
+				? `${identity.providerID}/${identity.id}`
+				: undefined;
 			this.stopReason = undefined;
-			if (!this.steps.has(assistantMessageID))
-				this.steps.set(assistantMessageID, {
-					usage: {},
-					tools: new Map(),
-					pending: new Map(),
-				});
+			this.steps.set(assistantMessageID, {
+				model: identity,
+				tools: new Map(),
+				pending: new Map(),
+			});
 			return [];
 		}
 		if (!("assistantMessageID" in event.data)) return [];
@@ -726,7 +855,8 @@ export class ObservedTurn {
 			case "session.step.ended":
 			case "session.step.failed": {
 				const { finish } = event.data;
-				step.usage = stepUsage(event.data);
+				if (step.usage) return [];
+				step.usage = measuredUsage(event.data, step);
 				this.stopReason =
 					finish === "stop"
 						? "end_turn"
@@ -737,6 +867,25 @@ export class ObservedTurn {
 								: undefined;
 				return [];
 			}
+			case "session.tool.input.delta":
+			case "session.tool.progress": {
+				const tool = step.tools.get(event.data.id);
+				if (!tool || tool.closed || step.usage) return [];
+				if (
+					event.type === "session.tool.progress" &&
+					(!event.data.metadata ||
+						typeof event.data.metadata !== "object" ||
+						Array.isArray(event.data.metadata) ||
+						!Object.keys(event.data.metadata).length)
+				)
+					return [];
+				if (
+					event.type === "session.tool.input.delta" &&
+					(typeof event.data.delta !== "string" || !event.data.delta)
+				)
+					return [];
+				return this.heartbeat();
+			}
 			case "session.text.delta":
 			case "session.reasoning.delta": {
 				const type =
@@ -744,10 +893,15 @@ export class ObservedTurn {
 						? "agent_message_chunk"
 						: "agent_thought_chunk";
 				const key = type + event.data.ordinal;
-				if (event.data.delta) {
+				if (
+					!step.usage &&
+					typeof event.data.delta === "string" &&
+					event.data.delta
+				) {
 					const existing = step.pending.get(key);
 					if (existing) existing.text += event.data.delta;
 					else step.pending.set(key, { type, text: event.data.delta });
+					return this.heartbeat();
 				}
 				return [];
 			}
@@ -822,14 +976,19 @@ export class ObservedTurn {
 		const exitCode =
 			typeof exit === "number" && Number.isSafeInteger(exit) ? exit : undefined;
 		if (event.type === "session.tool.failed") {
-			const output = [event.data.error.message, content]
-				.filter(Boolean)
-				.join("\n");
+			const { error } = event.data;
+			const output =
+				error.type === "tool.execution" ||
+				error.type === "aborted" ||
+				error.type === "permission.rejected"
+					? [error.message, content].filter(Boolean).join("\n")
+					: failureFromError(error).evidence;
 			return closeTool(
 				tool,
 				event.data.error.type === "aborted" ? "cancelled" : "failed",
 				output,
 				exitCode,
+				error.type === "permission.rejected",
 			);
 		}
 		// A resumed parent reuses an existing child by session ID instead of creating
@@ -937,7 +1096,10 @@ export class ObservedTurn {
 		const result: ResultChunk = {
 			type: "result",
 			sessionId: this.sessionId,
-			...aggregateUsage(Array.from(this.steps.values(), (step) => step.usage)),
+			...aggregateUsage([
+				...Array.from(this.steps.values(), (step) => step.usage ?? {}),
+				...this.compactions,
+			]),
 		};
 		if (this.text.length) result.text = this.text.join("");
 		if (this.model) result.resolvedModel = { id: this.model };

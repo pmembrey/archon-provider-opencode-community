@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createTurnMessageQueue } from "@archon/provider-contract";
 import { OpenCode } from "@opencode/client";
 import { streamSession, withService } from "../src/runtime";
 
@@ -18,6 +19,7 @@ function endpoint(
 	lookup?: Response,
 	mode:
 		| "complete"
+		| "steering"
 		| "hang"
 		| "disconnect"
 		| "queued-interrupt"
@@ -29,6 +31,7 @@ function endpoint(
 ) {
 	const requests: Request[] = [];
 	const started = Promise.withResolvers<void>();
+	const steered = Promise.withResolvers<void>();
 	let source!: ReadableStreamDefaultController<Uint8Array>;
 	let seq = 0;
 	let streamClosed = false;
@@ -49,7 +52,11 @@ function endpoint(
 		const req = new Request(input, init);
 		requests.push(req);
 		const path = new URL(req.url).pathname;
-		if (path === "/api/session/previous") return lookup!;
+		if (
+			path === "/api/session/previous" ||
+			(lookup && path === `/api/session/${session.id}`)
+		)
+			return lookup!;
 		if (path === "/api/session" && req.method === "POST")
 			return Response.json({ data: session });
 		if (path === "/api/agent")
@@ -133,6 +140,39 @@ function endpoint(
 			return new Response(null, { status: 204 });
 		}
 		if (path.endsWith("/prompt")) {
+			// session.prompt accepts caller-chosen IDs. As observed in 2.4.3
+			// and 2.5.1, resume:false leaves undelivered input in the inbox.
+			if (mode === "steering") {
+				const input = await req.clone().json();
+				if (input.delivery === "steer") {
+					const sessionID = session.id;
+					const inboxID = input.id;
+					steered.resolve();
+					if (input.text === "refused")
+						return Response.json(
+							{ _tag: "ConflictError", message: "conflict" },
+							{ status: 409 },
+						);
+					const item = {
+						type: "user",
+						delivery: "steer",
+						payload: { text: input.text, metadata: input.metadata },
+					};
+					event("session.inbox.enqueued", { sessionID, inboxID, item });
+					if (input.text === "cancelled")
+						event("session.inbox.cancelled", { sessionID, inboxID });
+					if (input.text === "received")
+						event("session.inbox.delivered", { sessionID, inboxID });
+					if (input.text === "late") {
+						event("session.inbox.delivered", {
+							sessionID: "unrelated",
+							inboxID,
+						});
+						event("session.execution.succeeded", { sessionID });
+					}
+					return Response.json({ data: { id: inboxID, sessionID, ...item } });
+				}
+			}
 			const inboxID = "this-prompt";
 			const sessionID = session.id;
 			event("session.inbox.enqueued", {
@@ -189,6 +229,7 @@ function endpoint(
 		}),
 		requests,
 		started: started.promise,
+		steered: steered.promise,
 	};
 }
 
@@ -305,7 +346,7 @@ test("resuming switches the model and agent before the prompt", async () => {
 	const chunks = await Array.fromAsync(
 		streamSession(
 			native.client,
-			{ ...base, resumeSessionId: "previous" },
+			{ ...base, resumeSessionId: session.id },
 			"review",
 		),
 	);
@@ -323,7 +364,7 @@ test("a resumed unnamed turn restores the native default when the previous turn'
 		Response.json({ data: { ...session, agent: "one-turn-agent" } }),
 	);
 	const chunks = await Array.fromAsync(
-		streamSession(native.client, { ...base, resumeSessionId: "previous" }),
+		streamSession(native.client, { ...base, resumeSessionId: session.id }),
 	);
 	const switched = native.requests.find(
 		(req) =>
@@ -340,7 +381,7 @@ test("an active native session or a session in another checkout cannot run in th
 	]) {
 		const native = endpoint(Response.json({ data: { ...session, ...extra } }));
 		const chunks = await Array.fromAsync(
-			streamSession(native.client, { ...base, resumeSessionId: "previous" }),
+			streamSession(native.client, { ...base, resumeSessionId: session.id }),
 		);
 		expect(chunks.at(-1)).toMatchObject({ type: "result", isError: true });
 		expect(native.requests).toHaveLength(1);
@@ -398,7 +439,7 @@ test("owned stdio services exit on normal return and cancellation, leaving a con
 			exe,
 			`#!${process.execPath}
 if (!process.argv.includes("--stdio") || !process.env.OPENCODE_PASSWORD) process.exit(2);
-const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid})});
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid,version:"2.4.3"})});
 console.log(JSON.stringify({url:server.url.origin}));
 process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
 		);
@@ -452,7 +493,7 @@ test("model discovery retries a pre-address startup exit once", async () => {
 import { appendFileSync, mkdirSync } from 'node:fs';
 appendFileSync(${JSON.stringify(starts)}, 'start\\n');
 try { mkdirSync(${JSON.stringify(cold)}); process.exit(1); } catch {}
-const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid})});
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid,version:"2.4.3"})});
 console.log(JSON.stringify({url:server.url.origin}));
 process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
 		);
@@ -479,7 +520,7 @@ test("a scope or catalog error after startup does not start another service", as
 			`#!${process.execPath}
 import { appendFileSync } from 'node:fs';
 appendFileSync(${JSON.stringify(starts)}, 'start\\n');
-const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid})});
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid,version:"2.4.3"})});
 console.log(JSON.stringify({url:server.url.origin}));
 process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
 		);
@@ -536,7 +577,7 @@ cat >/dev/null
 	}
 }, 15000);
 
-test("a startup that never publishes an address is not retried", async () => {
+test("invalid service JSON and URLs cannot leak diagnostics or trigger retries", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "archon-retry-"));
 	try {
 		const starts = join(dir, "starts");
@@ -545,7 +586,8 @@ test("a startup that never publishes an address is not retried", async () => {
 			exe,
 			`#!/bin/sh
 printf 'start\\n' >> "$ARCHON_STARTS"
-echo 'not an address'
+echo "$ARCHON_ADDRESS"
+cat >/dev/null
 `,
 		);
 		await chmod(exe, 0o755);
@@ -554,12 +596,25 @@ echo 'not an address'
 			PATH: `${dir}:${process.env.PATH}`,
 			ARCHON_STARTS: starts,
 		};
-		await expect(
-			withService(cwd, env, undefined, async () => "unreachable", {
-				retryStartup: true,
-			}),
-		).rejects.toThrow();
-		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(1);
+		for (const ARCHON_ADDRESS of [
+			"secret",
+			JSON.stringify({ url: "secret" }),
+		]) {
+			await expect(
+				withService(
+					cwd,
+					{ ...env, ARCHON_ADDRESS },
+					undefined,
+					async () => "unreachable",
+					{
+						retryStartup: true,
+					},
+				),
+			).rejects.toThrow(
+				/^OpenCode returned an invalid loopback service address$/,
+			);
+		}
+		expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(2);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
@@ -671,4 +726,239 @@ test("a delivery between the inbox and message reads wins", async () => {
 	);
 	expect(inboxRead).toBeGreaterThanOrEqual(0);
 	expect(messageRead).toBeGreaterThan(inboxRead);
+});
+
+test("startup validates the running service version before scope or catalog work", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-version-"));
+	try {
+		const exe = join(dir, "opencode");
+		await writeFile(
+			exe,
+			`#!${process.execPath}
+const server = Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({pid:process.pid,version:JSON.parse(process.env.VERSION)})});
+console.log(JSON.stringify({url:server.url.origin}));
+process.stdin.on('end',()=>process.exit(0));process.stdin.resume();`,
+			{ mode: 0o755 },
+		);
+		for (const version of ["2.4.2", "3.0.0", "2.5.1 junk", null, 251]) {
+			const env = {
+				...process.env,
+				PATH: `${dir}:${process.env.PATH}`,
+				VERSION: JSON.stringify(version),
+			};
+			let entered = false;
+			await expect(
+				withService(cwd, env, undefined, async () => {
+					entered = true;
+				}),
+			).rejects.toThrow(/version|supported/);
+			expect(entered).toBe(false);
+		}
+	} finally {
+		await rm(dir, { recursive: true, force: true });
+	}
+}, 15000);
+
+test("a mismatched, malformed or busy source cannot be forked or resumed", async () => {
+	for (const data of [
+		{ ...session, id: "wrong" },
+		{ ...session, time: { busy: "2" } },
+		{ ...session, time: null },
+		{ ...session, time: { busy: 3, idle: 1 } },
+	]) {
+		for (const forkSession of [false, true]) {
+			const native = endpoint(Response.json({ data }));
+			const chunks = await Array.fromAsync(
+				streamSession(native.client, {
+					...base,
+					resumeSessionId: session.id,
+					options: { forkSession },
+				}),
+			);
+			expect(chunks.at(-1)).toMatchObject({ type: "result", isError: true });
+			expect(chunks.at(-1)).not.toHaveProperty("sessionId");
+			expect(chunks.at(-1)).not.toHaveProperty("sessionNotFound");
+			expect(native.requests).toHaveLength(1);
+		}
+	}
+});
+
+test("steering distinguishes delivery, native refusal, cancellation and late input", async () => {
+	const native = endpoint(undefined, "steering");
+	const turnMessages = createTurnMessageQueue();
+	for (const text of ["refused", "cancelled", "received", "late"])
+		turnMessages.push(text);
+	const chunks = await Array.fromAsync(
+		streamSession(
+			native.client,
+			{ ...base, options: { turnMessages } },
+			undefined,
+			{ archonTurn: "own-token" },
+		),
+	);
+	const requests = native.requests
+		.filter((r) => r.url.endsWith("/prompt"))
+		.slice(1);
+	const sent = await Promise.all(requests.map((r) => r.json()));
+	expect(sent.map((input) => input.text)).toEqual([
+		"refused",
+		"cancelled",
+		"received",
+		"late",
+	]);
+	expect(new Set(sent.map((item) => item.id)).size).toBe(4);
+	for (const input of sent)
+		expect(input).toMatchObject({
+			delivery: "steer",
+			resume: false,
+			metadata: { archonTurn: "own-token", archonSteer: true },
+		});
+	const warnings = chunks.filter(
+		(c) => c.type === "warning" && c.code === "turn_message.refused",
+	);
+	expect(warnings).toHaveLength(3);
+	expect(chunks.at(-1)).not.toHaveProperty("failure");
+	expect(
+		native.requests
+			.filter((r) => r.method === "DELETE")
+			.map((r) => r.url.split("/").pop()),
+	).toEqual([sent[0].id, sent[3].id]);
+	turnMessages.push("too late");
+	turnMessages.close();
+	await Bun.sleep(0);
+	expect(native.requests.filter((r) => r.url.endsWith("/prompt"))).toHaveLength(
+		5,
+	);
+});
+
+test("aborting a turn withdraws its pending steering item and stops reading", async () => {
+	const native = endpoint(undefined, "steering");
+	const controller = new AbortController();
+	const turnMessages = createTurnMessageQueue();
+	turnMessages.push("queued");
+	const running = Array.fromAsync(
+		streamSession(
+			native.client,
+			{ ...base, options: { turnMessages, abortSignal: controller.signal } },
+			undefined,
+			{ archonTurn: "token" },
+		),
+	);
+	await native.steered;
+	controller.abort(new Error("cancel queued steer"));
+	await expect(running).rejects.toThrow("cancel queued steer");
+	turnMessages.close();
+	const prompts = native.requests.filter((r) => r.url.endsWith("/prompt"));
+	const queued = await prompts[1].json();
+	expect(
+		native.requests
+			.filter((r) => r.method === "DELETE")
+			.map((r) => r.url.split("/").pop()),
+	).toEqual([queued.id]);
+	expect(
+		native.requests.filter((r) =>
+			new URL(r.url).pathname.endsWith("/interrupt"),
+		),
+	).toHaveLength(1);
+});
+
+test("engine messages are not read before the initial prompt is delivered", async () => {
+	const native = endpoint(undefined, "queued-interrupt");
+	let reads = 0;
+	async function* messages() {
+		reads++;
+		yield "unused";
+	}
+	const chunks = await Array.fromAsync(
+		streamSession(native.client, {
+			...base,
+			options: { turnMessages: messages() },
+		}),
+	);
+	expect(chunks.at(-1)).toMatchObject({ isError: true });
+	expect(reads).toBe(0);
+});
+
+test("a fork must have independent lineage and only its own synthetic notice", async () => {
+	// Shape recorded from 2.4.3 and 2.5.1. Vary one piece of the returned
+	// fork or inbox at a time. No source mutations or inference are permitted.
+	const source = { ...session, id: "source" };
+	const branch = {
+		...session,
+		id: "branch",
+		fork: {
+			sessionID: source.id,
+			boundary: { type: "through", messageID: "end" },
+		},
+	};
+	const notice = {
+		id: "msg_fork_notice_branch",
+		sessionID: "branch",
+		type: "synthetic",
+		delivery: "steer",
+	};
+	for (const [fork, items, mayDelete, delivered] of [
+		[{ ...branch, id: source.id }, [notice], false],
+		[
+			{ ...branch, fork: { ...branch.fork, sessionID: "other" } },
+			[notice],
+			false,
+		],
+		[{ ...branch, location: { directory: "/" } }, [notice], false],
+		[branch, [], false],
+		[branch, [notice, notice], false],
+		[branch, [{ ...notice, id: "other" }], false],
+		[branch, [{ ...notice, type: "user" }], false],
+		[branch, [{ ...notice, sessionID: source.id }], false],
+		[branch, [notice], true], // Native cancel returned success but the notice remains.
+		[branch, [notice], true, true], // Already delivered, so the inbox is empty.
+	] as const) {
+		const requests: string[] = [];
+		const fetcher = async (input: RequestInfo | URL, init?: RequestInit) => {
+			const req = new Request(input, init);
+			const path = new URL(req.url).pathname;
+			requests.push(`${req.method} ${path}`);
+			if (path === "/api/session/source")
+				return Response.json({ data: source });
+			if (path === "/api/session/source/inbox")
+				return Response.json({ data: [] });
+			if (path === "/api/session/source/fork")
+				return Response.json({ data: fork });
+			if (path === "/api/session/branch/inbox")
+				return Response.json({
+					data:
+						delivered && requests.some((r) => r.startsWith("DELETE "))
+							? []
+							: items,
+				});
+			if (path === "/api/session/branch/message/msg_fork_notice_branch")
+				return Response.json({ data: notice });
+			if (
+				path === "/api/session/branch/inbox/msg_fork_notice_branch" &&
+				req.method === "DELETE"
+			)
+				return new Response(null, { status: 204 });
+			throw Error("Unexpected request");
+		};
+		const client = OpenCode.make({
+			baseUrl: "http://fixture",
+			fetch: Object.assign(fetcher, { preconnect: fetch.preconnect }),
+		});
+		const chunks = await Array.fromAsync(
+			streamSession(client, {
+				...base,
+				resumeSessionId: source.id,
+				options: { forkSession: true },
+			}),
+		);
+		expect(chunks).toHaveLength(1);
+		expect(chunks[0]).toMatchObject({ type: "result", isError: true });
+		expect(chunks[0]).not.toHaveProperty("sessionId");
+		expect(requests.filter((r) => !r.startsWith("GET "))).toEqual([
+			"POST /api/session/source/fork",
+			...(mayDelete
+				? ["DELETE /api/session/branch/inbox/msg_fork_notice_branch"]
+				: []),
+		]);
+	}
 });

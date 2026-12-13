@@ -21,11 +21,13 @@ shift
 
 case "$command" in
   api)
+    slurp=false
     filter=
     endpoint=
     while [ $# -gt 0 ]; do
       case "$1" in
         --paginate) shift ;;
+        --slurp) slurp=true; shift ;;
         --jq) filter=$2; shift 2 ;;
         *) endpoint=$1; shift ;;
       esac
@@ -36,14 +38,10 @@ case "$command" in
           echo "fake-gh: unable to list releases" >&2
           exit 1
         fi
-        [ -f "$state/release" ] || exit 0
-        id=42
-        if [ -f "$state/release.id" ]; then
-          id=$(cat "$state/release.id")
-        fi
-        printf '%s\t%s\t%s\n' "$id" "$(cat "$state/tag")" "$(tr -d '\n' < "$state/draft")"
-        if [ -f "$state/duplicates" ]; then
-          cat "$state/duplicates"
+        if [ "$slurp" = true ]; then
+          cat "$state/pages.json"
+        else
+          jq -r ".[] | ($filter)" "$state/pages.json"
         fi
         ;;
       'repos/'*'/releases/'[0-9]*)

@@ -50,6 +50,57 @@ test("a schema using a string format reaches the endpoint and validates", async 
 	);
 }, 30000);
 
+test("a workflow gets one result-only correction within the same turn", async () => {
+	let step = 0;
+	let correct = false;
+	await withFixture(
+		(req) => {
+			step++;
+			if (step === 1)
+				return callTool(req, STRUCTURED_TOOL, { at: "yesterday" });
+			if (step === 2) {
+				expect(req.tools?.map((tool) => tool.function.name)).toEqual([
+					STRUCTURED_TOOL,
+				]);
+				expect(JSON.stringify(req.messages)).toContain("yesterday");
+				return callTool(req, STRUCTURED_TOOL, {
+					at: correct ? at : "tomorrow",
+				});
+			}
+			expect(req.tools ?? []).toHaveLength(0);
+			return answer(req, "done");
+		},
+		async (f) => {
+			const { client } = await f.connect();
+			for (correct of [true, false]) {
+				step = 0;
+				const chunks = await Array.fromAsync(
+					client.sendQuery("Submit a timestamp.", f.cwd, undefined, {
+						model: "fixture/org/model",
+						nodeConfig: { nodeId: "clock" },
+						outputFormat: { type: "json_schema", schema },
+					}),
+				);
+				expect(step).toBe(3);
+				expect(chunks.filter((c) => c.type === "session")).toHaveLength(1);
+				expect(
+					chunks
+						.filter((c) => c.type === "tool_call_update")
+						.map((c) => c.status),
+				).toEqual(["failed", correct ? "completed" : "failed"]);
+				expect(chunks.at(-2)).toMatchObject({
+					tokens: { input: 21, output: 9 },
+					...(correct
+						? { structuredOutput: { at } }
+						: { failure: { class: "schema_unmet" } }),
+				});
+				if (!correct)
+					expect(chunks.at(-2)).not.toHaveProperty("structuredOutput");
+			}
+		},
+	);
+}, 30000);
+
 // RFC 3339 §5.6 requires the colon in an offset. JSON Schema 2020-12 §7.3.5
 // defines `uuid` as a bare UUID.
 const invalidFormats = [

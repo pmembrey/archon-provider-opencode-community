@@ -24,6 +24,19 @@ export type VersionProbe = (
 const runVersion: VersionProbe = (command, args, options) =>
 	exec(command, args, options);
 
+export class UnsupportedRuntimeError extends Error {}
+
+export function requireSupportedRuntime(version: unknown) {
+	if (typeof version !== "string" || !isSemver(version))
+		throw new UnsupportedRuntimeError(
+			"OpenCode returned an unrecognized version.",
+		);
+	if (!Bun.semver.satisfies(version, SUPPORTED_OPENCODE_RANGE))
+		throw new UnsupportedRuntimeError(
+			`OpenCode ${version} is outside the supported ${SUPPORTED_OPENCODE_RANGE} range.`,
+		);
+}
+
 function failed(message: string, remedy?: string) {
 	return {
 		checks: [
@@ -133,16 +146,13 @@ export function createDiagnose(
 				"opencode --version returned an empty version.",
 				installRemedy,
 			);
-		if (!isSemver(version))
-			return failed(
-				"opencode --version returned an unrecognized version.",
-				installRemedy,
-			);
-		if (!Bun.semver.satisfies(version, SUPPORTED_OPENCODE_RANGE))
-			return failed(
-				`OpenCode ${version} is outside the supported ${SUPPORTED_OPENCODE_RANGE} range.`,
-				installRemedy,
-			);
+		try {
+			requireSupportedRuntime(version);
+		} catch (error) {
+			if (error instanceof UnsupportedRuntimeError)
+				return failed(error.message, installRemedy);
+			throw error;
+		}
 		return {
 			checks: [
 				{
