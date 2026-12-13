@@ -77,7 +77,7 @@ Engine messages reach each active member in order at the next model step. They c
 
 Use a tool-capable backend. The provider requests a schema-bearing `archon_submit_result` call and validates the submitted arguments. OpenAI-compatible transports receive a strict function definition. Gemini uses required tool selection. Actual decoding guarantees depend on the backend. Integration tests exercise OpenAI-compatible and Gemini Interactions requests against local endpoints. Unit tests also cover Responses, Messages and Gemini GenerateContent.
 
-If the backend ignores required tool selection and finishes successfully without attempting the result tool, the provider checks the final assistant step for one complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, reasoning, surrounding prose, incomplete output and failed result calls cannot supply an answer.
+A successful result tool call takes precedence. If OpenCode finishes successfully without one, even after a failed call, the provider checks the final assistant step for a complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, failed tool arguments, reasoning, surrounding prose and incomplete output cannot supply an answer.
 
 Use an object at the root and list every property in `required`, including nested fields. Strict preparation closes objects. Use nullable fields for optional values. Unknown formats, unsupported schema conversions and the optional format bounds such as `formatMinimum` fail before inference.
 
@@ -98,7 +98,7 @@ For a group, declare one object property per agent. Each agent sees only its por
       additionalProperties: false
 ```
 
-For a workflow node with a node ID, an invalid submission that reaches the result handler gets one correction opportunity in the same turn. Only the result tool is available during correction. This can cost another model step and remains subject to native step limits. A missing or invalid answer, exhausted correction or invalid combined result fails the node with `schema_unmet`. Archon does not start an additional correction loop.
+For a workflow node with a node ID, the result handler reports the failing schema rule to the model and Archon when validation fails. The model gets one opportunity to retry with only the result tool available. This can cost another model step and remains subject to native step limits. If the retry also fails, the provider still checks any final assistant answer. A missing or invalid answer or an invalid combined result fails the node with `schema_unmet`. Archon does not start an additional correction loop.
 
 ## Capability scoping
 

@@ -9,6 +9,7 @@ import {
 	systemPromptText,
 } from "@archon/provider-contract";
 import type { OpenCodeClient } from "@opencode/client";
+import type { ValidateFunction } from "ajv";
 import { STRUCTURED_TOOL } from "./constants";
 import { verifyMcp } from "./mcp";
 import { openToolBridge } from "./native-tools";
@@ -206,7 +207,7 @@ export async function prepareConfig(
 	named?: readonly [string, AgentDefinition],
 	parentEnv: NodeJS.ProcessEnv = process.env,
 	mcp: Record<string, unknown> = {},
-	validate?: (value: unknown) => boolean,
+	validate?: ValidateFunction,
 ) {
 	const inherited = inheritedOverlay(parentEnv.OPENCODE_CONFIG_CONTENT);
 	checkScopeFields(inherited, [

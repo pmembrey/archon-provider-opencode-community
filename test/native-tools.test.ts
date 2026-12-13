@@ -2,6 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { STRUCTURED_TOOL } from "../src/constants";
+import { compileOutputSchema } from "../src/events";
 import { openToolBridge } from "../src/native-tools";
 
 test("the tool socket requires its owner, token, a fresh invocation and exact flat input", async () => {
@@ -63,6 +65,51 @@ test("the tool socket requires its owner, token, a fresh invocation and exact fl
 		abort.abort();
 		expect(await post({ id: "last" })).toBe(403);
 		expect(calls).toEqual(["one:call", "one:second:call"]);
+	} finally {
+		await bridge.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
+
+test("result validation feedback belongs to one authenticated session, message and call", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "archon-bridge-"));
+	const bridge = openToolBridge(
+		dir,
+		[],
+		undefined,
+		undefined,
+		compileOutputSchema({ type: "object", required: ["complete"] }),
+	);
+	const { socket, secret } = bridge.settings;
+	const feedback = bridge.bindSession("owner");
+	async function reject(sessionID: string, messageID: string) {
+		const res = await fetch("http://localhost/", {
+			unix: socket,
+			method: "POST",
+			headers: { authorization: `Bearer ${secret}` },
+			body: JSON.stringify({
+				name: STRUCTURED_TOOL,
+				sessionID,
+				messageID,
+				id: "call",
+				input: {},
+			}),
+		});
+		await res.text();
+		return res.status;
+	}
+	try {
+		expect(await reject("child", "step")).toBe(403);
+		expect(feedback("step", "call")).toBeUndefined();
+		expect(await reject("owner", "step")).toBe(200);
+		expect(feedback("step", "call")).toContain("complete");
+		expect(feedback("step", "different")).toBeUndefined();
+		expect(feedback("other", "call")).toBeUndefined();
+		expect(await reject("owner", "step")).toBe(409);
+		expect(feedback("step", "call")).toContain("complete");
+		expect(await reject("owner", "next")).toBe(200);
+		expect(feedback("step", "call")).toContain("complete");
+		expect(feedback("next", "call")).toContain("complete");
 	} finally {
 		await bridge.close();
 		await rm(dir, { recursive: true, force: true });

@@ -34,7 +34,7 @@ export interface TurnSettings {
 }
 
 type TurnState = {
-	submitted: boolean;
+	submission?: "reserved" | "accepted";
 	correcting?: boolean;
 	transport: "pending" | "enforced" | "unsupported";
 };
@@ -346,7 +346,7 @@ export default {
 							const state = turns.get(context.sessionID);
 							if (
 								!state ||
-								state.submitted ||
+								state.submission ||
 								state.correcting ||
 								!permitted(name)
 							)
@@ -430,7 +430,7 @@ export default {
 					input: schema,
 					execute: async (input, context) => {
 						const state = turns.get(context.sessionID);
-						if (!state || state.submitted)
+						if (!state || state.submission)
 							throw new Error("Result tool is inactive for this session");
 						if (state.transport !== "enforced") {
 							state.transport = "unsupported";
@@ -440,7 +440,7 @@ export default {
 						}
 						// Reserve the slot before awaiting validation. A second submission in
 						// the same model step must never race the first.
-						state.submitted = true;
+						state.submission = "reserved";
 						if (native?.checkResult) {
 							const verdict = await invokeTool(
 								native,
@@ -453,19 +453,20 @@ export default {
 								},
 								context.signal,
 							);
-							if (verdict === "invalid" && !state.correcting) {
+							if (verdict.startsWith("invalid: ")) {
+								const reason = verdict.slice("invalid: ".length);
+								if (state.correcting) throw Error(reason);
 								state.correcting = true;
-								state.submitted = false;
+								state.submission = undefined;
 								state.transport = "pending";
 								throw Error(
-									"The result failed schema validation. Correct it once using only the result tool.",
+									`${reason} Correct it once using only the result tool.`,
 								);
 							}
 							if (verdict !== "accepted")
-								throw Error(
-									"The corrected result did not pass schema validation.",
-								);
+								throw Error("Archon could not confirm result validation.");
 						}
+						state.submission = "accepted";
 						return { content: "Result submitted. The work is complete." };
 					},
 				}),
@@ -504,7 +505,7 @@ export default {
 						// so reopening the tool would let a second one replace it.
 						const previous = turns.get(event.sessionID);
 						turns.set(event.sessionID, {
-							submitted: previous?.submitted ?? false,
+							submission: previous?.submission,
 							correcting: previous?.correcting,
 							transport: "pending",
 						});
@@ -526,7 +527,7 @@ export default {
 			}
 			for (const tool of native?.definitions ?? []) {
 				if (
-					!state.submitted &&
+					!state.submission &&
 					!state.correcting &&
 					!Object.hasOwn(event.tools, tool.name)
 				)
@@ -545,12 +546,15 @@ export default {
 					"OpenCode driver did not use a supported structured-output transport",
 				);
 			state.transport = "pending";
-			if (state.submitted) {
+			if (state.submission) {
 				// V2 starts another model step after a completed tool. No more actions are needed.
 				event.tools = {};
 				event.system.push({
 					type: "text",
-					text: "The final result has been submitted. Finish the turn now.",
+					text:
+						state.submission === "accepted"
+							? "The final result has been submitted. Finish the turn now."
+							: "Result submission failed. Return only the complete corrected JSON object matching the requested schema. Do not repeat the work.",
 				});
 			} else {
 				if (!Object.hasOwn(event.tools, settings.tool))
@@ -579,7 +583,12 @@ export default {
 			queued.delete(event.sessionID);
 			// Text recovery has no result-tool execute hook to check the transport.
 			// On 2.4.3 and 2.5.1 an idle hook error fails execution before success.
-			if (schema && state && !state.submitted && state.transport !== "enforced")
+			if (
+				schema &&
+				state &&
+				!state.submission &&
+				state.transport !== "enforced"
+			)
 				throw Error(
 					"OpenCode driver did not use a supported structured-output transport",
 				);
@@ -627,7 +636,7 @@ export default {
 			};
 			await ctx.session.hook("http.request", async (event) => {
 				const state = turns.get(event.sessionID);
-				if (!state || event.kind !== "primary" || state.submitted) return;
+				if (!state || event.kind !== "primary" || state.submission) return;
 				try {
 					const original = event.request;
 					const encoding = bodyEncoding(original);
@@ -660,7 +669,7 @@ export default {
 			});
 			await ctx.session.hook("experimental.ws.send", (event) => {
 				const state = turns.get(event.sessionID);
-				if (!state || event.kind !== "primary" || state.submitted) return;
+				if (!state || event.kind !== "primary" || state.submission) return;
 				try {
 					event.frame = JSON.stringify(
 						constrain(state, JSON.parse(event.frame)),

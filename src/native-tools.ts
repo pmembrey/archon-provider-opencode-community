@@ -7,6 +7,7 @@ import {
 	PluginRemoteError,
 	PROVIDER_PLUGIN_MAX_MESSAGE_BYTES,
 } from "@archon/provider-contract/plugin";
+import type { ValidateFunction } from "ajv";
 import { STRUCTURED_TOOL } from "./constants";
 
 // Only the plugin for this turn knows the private socket and capability. Handlers
@@ -16,7 +17,7 @@ export function openToolBridge(
 	tools: NativeTool[],
 	signal?: AbortSignal,
 	agentKey?: string,
-	validate?: (value: unknown) => boolean,
+	validate?: ValidateFunction,
 ) {
 	const handlers = new Map<
 		string,
@@ -43,6 +44,7 @@ export function openToolBridge(
 	const socket = join(directory, "tools.sock");
 	const secret = crypto.randomUUID();
 	let owner: string | undefined;
+	const feedback = new Map<string, string>();
 	const seen = new Set<string>();
 	const ids = new Set<string>();
 	const server = Bun.serve({
@@ -73,7 +75,16 @@ export function openToolBridge(
 			seen.add(key);
 			if (validate && call.name === STRUCTURED_TOOL) {
 				try {
-					return new Response(validate(call.input) ? "accepted" : "invalid");
+					if (validate(call.input)) return new Response("accepted");
+					// Use the authored schema path, never the input, instancePath
+					// or arbitrary keys reported by the model.
+					const issue = validate.errors?.[0];
+					const detail = issue
+						? ` at ${issue.schemaPath}${issue.message ? ` (${issue.message})` : ""}`
+						: "";
+					const message = `Result failed schema validation${detail}.`;
+					feedback.set(key, message);
+					return new Response(`invalid: ${message}`);
 				} catch {
 					return new Response(null, { status: 500 });
 				}
@@ -105,6 +116,10 @@ export function openToolBridge(
 		bindSession(id: string) {
 			if (owner || !id) throw Error("Invalid tool bridge owner");
 			owner = id;
+			return (messageID: string, callID: string) =>
+				owner === id
+					? feedback.get(JSON.stringify([messageID, callID]))
+					: undefined;
 		},
 		async close() {
 			owner = undefined;
