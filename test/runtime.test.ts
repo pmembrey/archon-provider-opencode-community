@@ -275,7 +275,7 @@ test("invalid output schemas fail before submitting or creating a native session
 	});
 });
 
-test("only the SDK session-not-found discriminator starts a fresh session", async () => {
+test("a missing source starts fresh but a failed lookup does not", async () => {
 	const missing = endpoint(
 		Response.json(
 			{
@@ -374,17 +374,55 @@ test("a resumed unnamed turn restores the native default when the previous turn'
 	expect(chunks.at(-1)).toMatchObject({ type: "result", resumed: true });
 });
 
-test("an active native session or a session in another checkout cannot run in the requested scope", async () => {
-	for (const extra of [
-		{ time: { busy: 20, idle: 12 } },
-		{ location: { directory: "/" } },
-	]) {
-		const native = endpoint(Response.json({ data: { ...session, ...extra } }));
-		const chunks = await Array.fromAsync(
-			streamSession(native.client, { ...base, resumeSessionId: session.id }),
-		);
-		expect(chunks.at(-1)).toMatchObject({ type: "result", isError: true });
-		expect(native.requests).toHaveLength(1);
+test("an active session cannot be resumed", async () => {
+	const native = endpoint(
+		Response.json({ data: { ...session, time: { busy: 20, idle: 12 } } }),
+	);
+	const chunks = await Array.fromAsync(
+		streamSession(native.client, { ...base, resumeSessionId: session.id }),
+	);
+	expect(chunks.at(-1)).toMatchObject({ isError: true });
+	expect(native.requests).toHaveLength(1);
+});
+
+test("a different or removed checkout follows the missing-source policy before any mutation", async () => {
+	for (const directory of ["/", join(cwd, crypto.randomUUID())]) {
+		for (const forkSession of [undefined, false, true]) {
+			const native = endpoint(
+				Response.json({
+					data: { ...session, id: "previous", location: { directory } },
+				}),
+			);
+			const chunks = await Array.fromAsync(
+				streamSession(native.client, {
+					...base,
+					resumeSessionId: "previous",
+					options: { forkSession },
+				}),
+			);
+			if (forkSession !== undefined) {
+				expect(chunks.at(-1)).toMatchObject({
+					isError: true,
+					sessionNotFound: true,
+				});
+				expect(native.requests).toHaveLength(1);
+				continue;
+			}
+			expect(chunks[0]).toMatchObject({
+				type: "warning",
+				code: "opencode.resume_failed",
+			});
+			expect(chunks.at(-1)).toMatchObject({
+				resumed: false,
+				sessionId: session.id,
+			});
+			expect(await native.requests[1].json()).toMatchObject({
+				location: { directory: cwd },
+			});
+			expect(
+				native.requests.slice(1).some((req) => req.url.includes("previous")),
+			).toBe(false);
+		}
 	}
 });
 

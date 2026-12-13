@@ -414,6 +414,19 @@ test("structured turn state is isolated per session", async () => {
 			return JSON.parse(await event.request.text());
 		};
 
+		// Both tested CLIs fail the execution if the idle hook throws.
+		prompt("unchecked", "m");
+		enterContext("unchecked", ["m"]);
+		expect(() => handlers.idle!({ sessionID: "unchecked" })).toThrow(
+			/transport/,
+		);
+		expect(enterContext("unchecked").tools).not.toHaveProperty(name);
+		prompt("checked", "m");
+		enterContext("checked", ["m"]);
+		await send("checked");
+		handlers.idle!({ sessionID: "checked" });
+		expect(enterContext("checked").tools).not.toHaveProperty(name);
+
 		prompt("a", "a1");
 		enterContext("a", ["a1"]);
 		expect((await send("a")).tool_choice).toBe("required");

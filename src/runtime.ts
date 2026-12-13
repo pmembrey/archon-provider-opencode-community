@@ -10,6 +10,7 @@ import type {
 } from "@archon/provider-contract";
 import {
 	isMessageNotFoundError,
+	isPermissionNotFoundError,
 	isSessionNotFoundError,
 	OpenCode,
 	type OpenCodeClient,
@@ -183,7 +184,7 @@ function failed(failure: ProviderFailure): ResultChunk {
 
 // Validate the source before any mutation. A fork can only be published once its
 // own directory, ancestry and inbox have also been verified.
-async function checkSession(
+async function sessionMatchesDirectory(
 	session: SessionInfo,
 	cwd: string,
 	expectedID?: string,
@@ -201,14 +202,6 @@ async function checkSession(
 		(expectedID !== undefined && session.id !== expectedID)
 	)
 		throw new Error("OpenCode returned an unexpected session ID");
-	const [sessionDirectory, requestedDirectory] = await Promise.all([
-		realpath(session.location.directory),
-		realpath(cwd),
-	]);
-	if (sessionDirectory !== requestedDirectory)
-		throw new Error(
-			"OpenCode session belongs to a different working directory",
-		);
 	const time = session.time;
 	if (
 		!time ||
@@ -224,6 +217,14 @@ async function checkSession(
 		(time.idle === undefined || time.busy > time.idle)
 	)
 		throw new Error("OpenCode session has an unfinished execution");
+	const requestedDirectory = await realpath(cwd);
+	try {
+		return (await realpath(session.location.directory)) === requestedDirectory;
+	} catch (cause) {
+		// Archon may already have removed the previous worktree.
+		if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw cause;
+	}
 }
 
 async function restoreSession(
@@ -241,7 +242,8 @@ async function restoreSession(
 			return undefined;
 		throw error;
 	}
-	await checkSession(source, cwd, sessionID);
+	if (!(await sessionMatchesDirectory(source, cwd, sessionID)))
+		return undefined;
 	// Ordinary resumes join the native queue. An explicit owner continuation
 	// or a fork needs a clean boundary without another prompt ahead of it.
 	if (fork === undefined) return source;
@@ -250,7 +252,8 @@ async function restoreSession(
 		throw new Error("OpenCode session has pending input");
 	if (!fork) return source;
 	const branch = await client.session.fork({ sessionID }, { signal });
-	await checkSession(branch, cwd);
+	if (!(await sessionMatchesDirectory(branch, cwd)))
+		throw Error("OpenCode fork belongs to a different working directory");
 	if (
 		branch.id === sessionID ||
 		branch.fork?.sessionID !== sessionID ||
@@ -380,7 +383,8 @@ export async function* streamSession(
 					yield {
 						...failed({
 							class: "unknown",
-							evidence: "OpenCode session was not found.",
+							evidence:
+								"OpenCode session was not found in the requested checkout.",
 						}),
 						sessionNotFound: true,
 					};
@@ -461,6 +465,33 @@ export async function* streamSession(
 			if (typeof event.value === "string") {
 				const warning = await steering.send(event.value, signal);
 				if (warning) yield warning;
+				continue;
+			}
+			if (event.value.type === "permission.asked") {
+				if (!observed.takePermission(event.value.data)) continue;
+				const requestID = event.value.data.id;
+				try {
+					// A bare reject interrupts execution. With feedback OpenCode
+					// refuses only the tool (permission.rejected).
+					await client.permission.reply(
+						{
+							sessionID,
+							requestID,
+							decision: "reject",
+							message:
+								"Unattended workflows cannot approve this request. Continue without this action.",
+						},
+						{ signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]) },
+					);
+				} catch (cause) {
+					// Interrupting a pending read on 2.4.3 and 2.5.1 removes the
+					// request before the buffered tool and execution events arrive.
+					if (
+						!isPermissionNotFoundError(cause) ||
+						cause.requestID !== requestID
+					)
+						throw cause;
+				}
 				continue;
 			}
 			const chunks = observed.accept(event.value);

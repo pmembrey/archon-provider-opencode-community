@@ -230,19 +230,19 @@ test("tool inputs and terminal statuses survive a stream cut and reused native c
 	expect(new Set(updates.map((c) => c.toolCallId)).size).toBe(4);
 });
 
-test("only a completed, validated result tool from this inbox supplies structured output", () => {
-	const schema = {
-		type: "object",
-		properties: { answer: { type: "integer" } },
-		required: ["answer"],
-		additionalProperties: false,
-	};
+const answerSchema = {
+	type: "object",
+	properties: { answer: { type: "integer" } },
+	required: ["answer"],
+	additionalProperties: false,
+};
+test("a result tool attempt takes precedence over text, including a failed attempt", () => {
 	for (const [input, status, valid] of [
 		[{ answer: 42 }, "completed", true],
 		[{ answer: "bad" }, "completed", false],
 		[{ answer: 42 }, "failed", false],
 	] as const) {
-		const turn = begin(schema);
+		const turn = begin(answerSchema);
 		for (const e of [
 			inputStart("read", "read"),
 			called("read", { answer: 100 }),
@@ -255,6 +255,8 @@ test("only a completed, validated result tool from this inbox supplies structure
 				: failure("out", "tool.execution"),
 		])
 			turn.accept(e);
+		turn.accept(start("post-tool"));
+		turn.accept(text('{"answer":88}', "post-tool"));
 		const [result] = turn.accept(end());
 		expect(result).toMatchObject(
 			valid
@@ -262,12 +264,100 @@ test("only a completed, validated result tool from this inbox supplies structure
 				: { type: "result", isError: true, failure: { class: "schema_unmet" } },
 		);
 	}
-	const unanswered = begin(schema);
-	unanswered.accept(text('{"answer":42}'));
-	expect(unanswered.accept(end())[0]).toMatchObject({
-		type: "result",
-		failure: { class: "schema_unmet" },
-	});
+});
+
+test("only the last assistant step can supply a complete JSON result", () => {
+	for (const body of [' {"answer":42} ', '```json\n{"answer":42}\n```']) {
+		const turn = begin(answerSchema);
+		turn.accept(text("Checking first."));
+		turn.accept(inputStart("read", "read"));
+		turn.accept(called("read", {}));
+		turn.accept(success("read", '{"answer":1}'));
+		turn.accept(start("final"));
+		turn.accept(text(body, "final"));
+		turn.accept(text('{"answer":0}'));
+		expect(turn.accept(end())[0]).toMatchObject({
+			structuredOutput: { answer: 42 },
+			text: `Checking first.${body}{"answer":0}`,
+		});
+	}
+});
+
+test("a JSON answer may span completed text blocks but cannot include unconfirmed deltas", () => {
+	for (const complete of [true, false]) {
+		const turn = begin(answerSchema);
+		turn.accept(text('{"answer":'));
+		turn.accept({
+			type: "session.text.delta",
+			id: String(++seq),
+			created: seq,
+			data: { ...owner, ordinal: 1, delta: "42}" },
+		});
+		if (complete)
+			turn.accept(
+				event("session.text.ended", { ...owner, ordinal: 1, text: "43}" }),
+			);
+		expect(turn.accept(end()).at(-1)).toMatchObject(
+			complete
+				? { structuredOutput: { answer: 43 } }
+				: { isError: true, failure: { class: "schema_unmet" } },
+		);
+	}
+});
+
+test("text recovery rejects stale, ambiguous, incomplete and schema-invalid answers", () => {
+	for (const body of [
+		"",
+		"oops",
+		'{"answer":"42"}',
+		'{"answer":42,"other":1}',
+		'Here is {"answer":42}',
+		'{"answer":42}{}',
+		'{"answer":',
+		"null",
+		'[{"answer":42}]',
+	]) {
+		const turn = begin(answerSchema);
+		turn.accept(text('{"answer":1}'));
+		turn.accept(start("final"));
+		turn.accept(
+			event("session.reasoning.ended", {
+				sessionID,
+				assistantMessageID: "final",
+				ordinal: 0,
+				text: '{"answer":2}',
+			}),
+		);
+		turn.accept(text(body, "final"));
+		const result = turn.accept(end())[0];
+		expect(result).toMatchObject({
+			isError: true,
+			failure: { class: "schema_unmet" },
+		});
+		expect(result).not.toHaveProperty("structuredOutput");
+	}
+});
+
+test("a non-final stop or interruption cannot promote valid text", () => {
+	for (const finish of ["length", "content-filter", "tool-calls"] as const) {
+		const turn = begin(answerSchema);
+		turn.accept(text('{"answer":42}'));
+		turn.accept(
+			event("session.step.ended", { ...owner, finish, tokens: usage, cost: 1 }),
+		);
+		expect(turn.accept(end())[0]).toMatchObject({
+			cost: 1,
+			failure: { class: "schema_unmet" },
+		});
+	}
+	const turn = begin(answerSchema);
+	turn.accept(text('{"answer":42}'));
+	expect(
+		turn.accept(
+			event("session.execution.interrupted", { sessionID, reason: "user" }),
+		)[0],
+	).toMatchObject({ isError: true, stopReason: "cancelled" });
+	expect(turn.accept(end())).toEqual([]);
 });
 
 test("V2 typed errors control failure class and retain the cost of partial work", () => {
@@ -328,25 +418,35 @@ test("V2 typed errors control failure class and retain the cost of partial work"
 	).toMatchObject({ failure: { class: "auth" } });
 });
 
-test("native pending permission fails its owner and closes in-flight calls", () => {
-	const turn = begin();
-	const request = {
-		type: "permission.asked",
-		id: "evt",
-		created: 1,
-		data: { sessionID, id: "perm", action: "read", resources: ["x"] },
-	} satisfies V2Event;
+test("only a delivered turn can reject its own permission request, once", () => {
+	const turn = new ObservedTurn(sessionID, "submitted");
+	const request = { sessionID, id: "perm", action: "read", resources: ["x"] };
+	expect(turn.takePermission(request)).toBe(false);
+	turn.accept(deliver());
+	turn.accept(start());
+	turn.accept(inputStart("call", "read"));
+	const source = {
+		type: "tool" as const,
+		messageID: assistantMessageID,
+		id: "call",
+	};
+	expect(turn.takePermission({ ...request, sessionID: "other" })).toBe(false);
 	expect(
-		turn.accept({ ...request, data: { ...request.data, sessionID: "other" } }),
-	).toEqual([]);
-	const [result] = turn.accept(request);
-	expect(result).toMatchObject({
-		type: "result",
-		failure: {
-			class: "misconfigured",
-			evidence: expect.stringContaining("read"),
-		},
-	});
+		turn.takePermission({
+			...request,
+			source: { ...source, messageID: "other" },
+		}),
+	).toBe(false);
+	expect(() => turn.takePermission({ ...request, source, id: "" })).toThrow(
+		/permission ID/,
+	);
+	expect(turn.takePermission({ ...request, source })).toBe(true);
+	expect(turn.takePermission({ ...request, source })).toBe(false);
+	turn.accept(failure("call", "permission.rejected"));
+	expect(turn.takePermission({ ...request, id: "late", source })).toBe(false);
+	expect(turn.takePermission({ ...request, id: "other" })).toBe(true);
+	turn.accept(end());
+	expect(turn.takePermission({ ...request, id: "later" })).toBe(false);
 });
 
 test("agent accounting keeps observed costs and omits incomplete totals", () => {

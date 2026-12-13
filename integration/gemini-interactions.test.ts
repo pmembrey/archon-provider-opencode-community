@@ -9,7 +9,7 @@ interface Interaction {
 
 // Function declarations, tool choice and streaming steps follow
 // https://ai.google.dev/api/interactions
-test("Gemini Interactions accepts the result tool and completes a structured turn", async () => {
+async function structuredTurn(useTool: boolean) {
 	const schema = {
 		type: "object",
 		properties: { count: { type: "integer" } },
@@ -19,10 +19,13 @@ test("Gemini Interactions accepts the result tool and completes a structured tur
 	let requests = 0;
 	await withFixture<Interaction>(
 		(req) => {
-			const submit = ++requests === 1;
-			if (submit) {
+			const submit = ++requests === 1 && useTool;
+			if (requests === 1) {
 				const result = req.tools?.find((t) => t.name === STRUCTURED_TOOL);
-				expect(result).toMatchObject({ type: "function", parameters: schema });
+				expect(result).toMatchObject({
+					type: "function",
+					parameters: schema,
+				});
 				expect(result).not.toHaveProperty("strict");
 				expect(req).not.toHaveProperty("tool_choice");
 				expect(req.generation_config.tool_choice).toBe("any");
@@ -38,7 +41,10 @@ test("Gemini Interactions accepts the result tool and completes a structured tur
 						name: STRUCTURED_TOOL,
 						arguments: { count: 3 },
 					}
-				: { type: "model_output", content: [{ type: "text", text: "done" }] };
+				: {
+						type: "model_output",
+						content: [{ type: "text", text: useTool ? "done" : '{"count":3}' }],
+					};
 			const events = [
 				{ event_type: "step.start", index: 0, step },
 				{ event_type: "step.stop", index: 0 },
@@ -69,7 +75,7 @@ test("Gemini Interactions accepts the result tool and completes a structured tur
 				type: "result",
 				structuredOutput: { count: 3 },
 			});
-			expect(requests).toBe(2);
+			expect(requests).toBe(useTool ? 2 : 1);
 		},
 		{},
 		{},
@@ -78,4 +84,15 @@ test("Gemini Interactions accepts the result tool and completes a structured tur
 			path: "/v1/interactions",
 		},
 	);
-}, 30000);
+}
+
+test(
+	"Gemini Interactions accepts the result tool and completes a structured turn",
+	() => structuredTurn(true),
+	30000,
+);
+test(
+	"Gemini Interactions recovers a JSON answer when required tool selection is ignored",
+	() => structuredTurn(false),
+	30000,
+);
