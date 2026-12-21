@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { answer, callTool, withFixture } from "./fixture";
+import { answer, callTool, installModels, withFixture } from "./fixture";
 
 const model = "fixture/org/model";
 
@@ -63,9 +63,7 @@ for (const valid of [true, false]) {
 			},
 			async (fixture) => {
 				const { client } = await fixture.connect();
-				const { models } = await client.listModels({
-					signal: AbortSignal.timeout(10000),
-				});
+				const models = await installModels(client, AbortSignal.timeout(10000));
 				const chunks = await Array.fromAsync(
 					client.sendQuery("Read README.md", fixture.cwd, undefined, { model }),
 				);
@@ -95,12 +93,8 @@ for (const valid of [true, false]) {
 				expect(result?.cost).toBeCloseTo(0.023932, 9);
 				if (valid) expect(result?.text).toBe("done");
 				else expect(result?.isError).toBe(true);
-				expect(models.find((m) => m.id === model)?.details).toEqual({
-					provider: "fixture",
-					modelId: "org/model",
-					reasoning: true,
-					cost: { input: 1, output: 2 },
-					contextWindow: 24000,
+				expect(models.find((m) => m.id === model)).toMatchObject({
+					reasoningLevels: ["low", "high"],
 				});
 			},
 			{

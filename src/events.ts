@@ -1136,6 +1136,14 @@ export class ObservedTurn {
 		validate: ValidateFunction,
 		lastStep: Step | undefined,
 	): ProviderFailure | undefined {
+		// Archon rejects the whole truncated pass, including a prior submission
+		// that would otherwise survive aggregation into a group result.
+		if (this.stopReason === "max_tokens")
+			return {
+				class: "schema_unmet",
+				evidence:
+					"OpenCode hit the output-token limit before completing the structured turn.",
+			};
 		// A failed result call can be followed by a complete corrected answer.
 		// Only a successful submission owns the result slot.
 		const source =

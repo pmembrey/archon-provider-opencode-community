@@ -377,7 +377,7 @@ export async function* streamSession(
 			);
 			if (session) resumed = true;
 			else {
-				// Protocol 6 owner continuations and forks require the requested
+				// Archon owner continuations and forks require the requested
 				// history. Let Archon decide whether this call can be retried cold.
 				if (options.forkSession !== undefined || args.beforePrompt) {
 					yield {

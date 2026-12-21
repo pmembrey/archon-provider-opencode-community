@@ -28,7 +28,7 @@ Run the full integration suite when touching provider, runtime, plugin, session,
 event, or configuration behavior:
 
 ```sh
-ARCHON_HOST_ROOT=/path/to/Archon-0.19.0 \
+ARCHON_HOST_ROOT=/path/to/Archon-0.20.2 \
 ARCHON_BASELINE_ROOT=/path/to/Archon-parity-baseline \
 OPENCODE_V1_BIN=/path/to/v1/opencode \
 OPENCODE_V2_BIN=/path/to/v2/opencode \

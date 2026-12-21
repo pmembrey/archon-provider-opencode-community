@@ -127,7 +127,7 @@ test("node scope allows only selected tools and skills even with Code Mode", asy
 	);
 }, 30000);
 
-test("Archon tools invoke only the current turn's handler over V6 and carry the tool id", async () => {
+test("Archon tools invoke only the current turn's handler over the provider connection and carry the tool id", async () => {
 	const calls: unknown[] = [];
 	let requests = 0;
 	await withFixture(

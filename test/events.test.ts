@@ -399,6 +399,39 @@ test("text recovery rejects stale, ambiguous, incomplete and schema-invalid answ
 	}
 });
 
+test("an output limit on the final step invalidates even a submitted result", () => {
+	for (const finish of ["length", "stop"] as const) {
+		const turn = begin(answerSchema);
+		turn.accept(inputStart("out", STRUCTURED_TOOL));
+		turn.accept(called("out", { answer: 42 }));
+		turn.accept(success("out", "recorded"));
+		turn.accept(start("final"));
+		turn.accept(
+			event("session.step.ended", {
+				sessionID,
+				assistantMessageID: "final",
+				finish,
+				tokens: usage,
+				cost: 1,
+			}),
+		);
+		const result = turn.accept(end())[0];
+		if (finish === "length") {
+			expect(result).toMatchObject({
+				cost: 1,
+				stopReason: "max_tokens",
+				isError: true,
+				failure: { class: "schema_unmet" },
+			});
+			expect(result).not.toHaveProperty("structuredOutput");
+		} else
+			expect(result).toMatchObject({
+				stopReason: "end_turn",
+				structuredOutput: { answer: 42 },
+			});
+	}
+});
+
 test("a non-final stop or interruption cannot promote valid text", () => {
 	for (const finish of ["length", "content-filter", "tool-calls"] as const) {
 		const turn = begin(answerSchema);
