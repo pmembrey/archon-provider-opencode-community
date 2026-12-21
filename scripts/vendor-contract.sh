@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 # The protocol package is maintained in the Archon monorepo and has no npm release.
-ref=f94d0e8e400abdd44dd9cbfdc1fe65e7faf582fc
+ref=ab9e3062a45bc5dc77533fbad55538b1cc0ed251
 upstream=${1:?Usage: scripts/vendor-contract.sh /path/to/Archon}
 dest=$(cd "$(dirname "$0")/../vendor" && pwd)
 tmp=$(mktemp -d)

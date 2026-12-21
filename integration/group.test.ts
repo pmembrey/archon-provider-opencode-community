@@ -20,7 +20,7 @@ const schema = {
 	additionalProperties: false,
 };
 
-test("a V6 group resumes each named session in a new process and validates the node result", async () => {
+test("a group resumes each named session in a new process and validates the node result", async () => {
 	let calls = 0;
 	await withFixture(
 		(req) => {

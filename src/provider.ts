@@ -10,6 +10,7 @@ import {
 } from "@archon/provider-contract";
 import type { ProviderLogSink } from "@archon/provider-contract/plugin";
 import type { ModelRef } from "@opencode/client";
+import { prepareConfig } from "./config";
 import { descriptor } from "./descriptor";
 import { UnsupportedRuntimeError } from "./diagnose";
 import {
@@ -19,7 +20,8 @@ import {
 } from "./events";
 import { broadcast, groupOutput, groupSession, memberSessions } from "./group";
 import { readMcp } from "./mcp";
-import { parseModelRef } from "./model";
+import { listChatModels, parseModelRef } from "./model";
+import { withService } from "./runtime";
 
 export interface SessionArgs {
 	prompt: string;
@@ -264,12 +266,57 @@ async function* runAgents(
 	yield result;
 }
 
+// Only install scope may use the native login. The host starts the plugin
+// with the request environment, so reject mixed scopes before starting OpenCode.
+// https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/provider-contract/src/agent-provider.ts
+const listModels: IAgentProvider["listModels"] = async ({
+	scope,
+	userCredentials,
+	userCredentialEnvKeys,
+	env,
+	signal,
+}) => {
+	if (scope !== "install") return { state: "unsupported" };
+	if (userCredentials?.length || userCredentialEnvKeys?.length)
+		return {
+			state: "failed",
+			reason: "OpenCode model discovery requires native credentials.",
+		};
+	try {
+		signal.throwIfAborted();
+		const cwd = process.cwd();
+		const config = await prepareConfig({}, undefined, env);
+		try {
+			return await withService(
+				cwd,
+				config.env,
+				signal,
+				async (client) => {
+					await config.verifyScope(client, cwd, signal);
+					return listChatModels(client, cwd, signal);
+				},
+				{ retryStartup: true },
+			);
+		} finally {
+			await config.cleanup();
+		}
+	} catch {
+		// Startup and configuration errors can quote tokens or response bodies.
+		return {
+			state: "failed",
+			reason:
+				"OpenCode model discovery failed. Check the OpenCode installation and provider configuration.",
+		};
+	}
+};
+
 export function createProvider(
 	run: SessionRunner,
 	log?: ProviderLogSink,
 ): IAgentProvider {
 	return {
 		getType: () => descriptor.id,
+		listModels,
 		getCapabilities: () => descriptor.capabilities,
 		checkCredential: async () => ({ state: "not_checked", source: "native" }),
 		async *sendQuery(prompt, cwd, resumeSessionId, options = {}) {

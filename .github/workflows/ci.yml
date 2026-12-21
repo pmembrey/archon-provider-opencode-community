@@ -61,11 +61,11 @@ jobs:
       OPENCODE_V1_SHA256: ${{ matrix.v1_sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Check out the Archon 0.19.0 host
+      - name: Check out the Archon 0.20.2 host
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: coleam00/Archon
-          ref: f94d0e8e400abdd44dd9cbfdc1fe65e7faf582fc
+          ref: ab9e3062a45bc5dc77533fbad55538b1cc0ed251
           path: .archon-host
           persist-credentials: false
       - name: Check out the Archon 0.17.1 parity baseline

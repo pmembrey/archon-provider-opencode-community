@@ -8,9 +8,9 @@ import {
 import { STRUCTURED_TOOL } from "../src/constants";
 import { createProvider } from "../src/provider";
 import { streamSession, withService } from "../src/runtime";
-import { answer, callTool, withFixture } from "./fixture";
+import { answer, callTool, installModels, withFixture } from "./fixture";
 
-test("the compiled binary conforms to protocol 6 and lists configured models", async () => {
+test("the compiled binary conforms to protocol 8 and lists configured models", async () => {
 	let completions = 0;
 	await withFixture(
 		(req) => {
@@ -39,11 +39,11 @@ test("the compiled binary conforms to protocol 6 and lists configured models", a
 		async (f) => {
 			const { client } = await f.connect();
 			const { signal } = new AbortController();
-			expect(client.descriptor.protocol).toBe(6);
+			expect(client.descriptor.protocol).toBe(8);
 			expect((await client.diagnose({ signal })).checks[0].status).toBe("ok");
-			expect(
-				(await client.listModels({ signal })).models.map((m) => m.id),
-			).toContain("fixture/org/model");
+			expect((await installModels(client, signal)).map((m) => m.id)).toContain(
+				"fixture/org/model",
+			);
 			expect(
 				await checkCredentialStatuses([
 					{
@@ -312,9 +312,7 @@ test("an environment-supplied integration.use effect keeps model discovery nativ
 		async (f) => {
 			const { client } = await f.connect();
 			const { signal } = new AbortController();
-			const models = (await client.listModels({ signal })).models.map(
-				(m) => m.id,
-			);
+			const models = (await installModels(client, signal)).map((m) => m.id);
 			expect(models).toContain("fixture/org/model");
 			expect(models).toContain("fixture/alternate");
 		},
@@ -340,9 +338,7 @@ test("an environment-supplied ask permission keeps model discovery native", asyn
 		async (f) => {
 			const { client } = await f.connect();
 			const { signal } = new AbortController();
-			const models = (await client.listModels({ signal })).models.map(
-				(m) => m.id,
-			);
+			const models = (await installModels(client, signal)).map((m) => m.id);
 			expect(models).toContain("fixture/org/model");
 			expect(models).toContain("fixture/alternate");
 		},
@@ -361,3 +357,71 @@ test("an environment-supplied ask permission keeps model discovery native", asyn
 		},
 	);
 }, 90000);
+
+// Archon 0.20 only permits the native login in install scope.
+// https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/provider-contract/src/agent-provider.ts
+test("stored credential discovery cannot borrow or pollute an install catalog", async () => {
+	await withFixture(
+		(req) => answer(req, "unexpected"),
+		async (f) => {
+			const { client } = await f.connect();
+			const signal = AbortSignal.timeout(15000);
+			const key = crypto.randomUUID();
+			const credentials = {
+				userCredentials: [{ kind: "api_key" as const, vendor: "fixture", key }],
+			};
+			const envKeys = { userCredentialEnvKeys: ["FIXTURE_MODEL_KEY"] };
+			for (const binding of [{}, credentials, envKeys]) {
+				expect(
+					await client.listModels({
+						scope: "user",
+						env: {},
+						signal,
+						...binding,
+					}),
+				).toEqual({ state: "unsupported" });
+			}
+			expect((await installModels(client, signal)).map((m) => m.id)).toContain(
+				"fixture/org/model",
+			);
+			for (const binding of [envKeys, credentials]) {
+				const result = await client.listModels({
+					scope: "install",
+					env: {},
+					signal,
+					...binding,
+				});
+				expect(result).toMatchObject({
+					state: "failed",
+					reason: expect.any(String),
+				});
+				expect(JSON.stringify(result)).not.toContain(key);
+			}
+			expect(
+				await client.listModels({
+					scope: "user",
+					env: {},
+					signal,
+					...credentials,
+				}),
+			).toEqual({ state: "unsupported" });
+		},
+	);
+}, 30000);
+
+test("a native installation with no available chat models is not connected", async () => {
+	await withFixture(
+		(req) => answer(req, "unexpected"),
+		async (f) => {
+			const { client } = await f.connect();
+			expect(
+				await client.listModels({
+					scope: "install",
+					env: {},
+					signal: AbortSignal.timeout(15000),
+				}),
+			).toEqual({ state: "not_connected" });
+		},
+		{ policies: [{ action: "provider.use", resource: "*", effect: "deny" }] },
+	);
+}, 30000);

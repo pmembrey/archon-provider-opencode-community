@@ -6,6 +6,7 @@ import {
 	answer,
 	type CompletionRequest,
 	callTool,
+	installModels,
 	withFixture,
 } from "./fixture";
 
@@ -219,10 +220,8 @@ test.skipIf(process.platform === "win32")(
 					ARCHON_STARTS: starts,
 				});
 				const { client } = await fixture.connect();
-				const models = await client.listModels({
-					signal: AbortSignal.timeout(15_000),
-				});
-				expect(models.models.map((model) => model.id).sort()).toEqual([
+				const models = await installModels(client, AbortSignal.timeout(15_000));
+				expect(models.map((model) => model.id).sort()).toEqual([
 					"fixture/alternate",
 					"fixture/org/model",
 				]);
@@ -257,8 +256,12 @@ test.skipIf(process.platform === "win32")(
 				});
 				const { client } = await fixture.connect();
 				await expect(
-					client.listModels({ signal: AbortSignal.timeout(15_000) }),
-				).rejects.toThrow(/service exited/i);
+					client.listModels({
+						scope: "install",
+						env: {},
+						signal: AbortSignal.timeout(15_000),
+					}),
+				).resolves.toEqual({ state: "failed", reason: expect.any(String) });
 				expect((await Bun.file(starts).text()).trim().split("\n")).toHaveLength(
 					2,
 				);

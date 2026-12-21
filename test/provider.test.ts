@@ -26,7 +26,7 @@ const collect = async (
 test("manifest and wire descriptor agree on the provider ID and protocol", () => {
 	expect(descriptor.id).toBe(manifest.name);
 	expect(manifest.executable).toBe(`archon-provider-${descriptor.id}`);
-	expect(descriptor.protocol).toBe(6);
+	expect(descriptor.protocol).toBe(8);
 	expect(descriptor.capabilities.toolRestrictions).toBe(true);
 });
 

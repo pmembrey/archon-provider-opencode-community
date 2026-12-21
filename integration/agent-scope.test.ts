@@ -1,7 +1,12 @@
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { answer, type CompletionRequest, withFixture } from "./fixture";
+import {
+	answer,
+	type CompletionRequest,
+	installModels,
+	withFixture,
+} from "./fixture";
 
 test("an agent gets its named skill and explicitly enabled native shell alias while other skills and denied tools stay absent", async () => {
 	const captured: CompletionRequest[] = [];
@@ -113,12 +118,8 @@ test("native global and project instructions survive while undeclared plugins, s
 			const file = join(project, "opencode.json");
 			await writeFile(file, authored);
 			const { client } = await fixture.connect();
-			const models = await client.listModels({
-				signal: AbortSignal.timeout(10000),
-			});
-			expect(models.models.map((model) => model.id)).toContain(
-				"fixture/org/model",
-			);
+			const models = await installModels(client, AbortSignal.timeout(10000));
+			expect(models.map((model) => model.id)).toContain("fixture/org/model");
 			expect(await Bun.file(marker).exists()).toBe(false);
 			expect(await Bun.file(mcpMarker).exists()).toBe(false);
 			const chunks = await Array.fromAsync(

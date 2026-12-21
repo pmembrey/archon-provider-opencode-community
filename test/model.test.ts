@@ -20,7 +20,9 @@ function catalog(response: Response) {
 }
 
 test("model discovery distinguishes an empty catalog from an invalid service response", async () => {
-	expect(await catalog(Response.json({ data: [] }))).toEqual({ models: [] });
+	expect(await catalog(Response.json({ data: [] }))).toEqual({
+		state: "not_connected",
+	});
 	for (const body of [
 		null,
 		{},
@@ -58,11 +60,19 @@ test("model discovery rejects whitespace-only provider, id and name", async () =
 });
 
 test("every catalog entry round-trips to its native provider and model", async () => {
-	const good = { providerID: "fixture", id: "org/model", name: "Org Model" };
+	const good = {
+		variants: [],
+		providerID: "fixture",
+		id: "org/model",
+		name: "Org Model",
+	};
 	expect(await catalog(Response.json({ data: [good] }))).toEqual({
+		state: "models",
 		models: [{ id: "fixture/org/model", label: "Org Model" }],
 	});
-	expect(await catalog(Response.json({ data: [] }))).toEqual({ models: [] });
+	expect(await catalog(Response.json({ data: [] }))).toEqual({
+		state: "not_connected",
+	});
 	for (const bad of [
 		{ providerID: " fixture", id: "org/model", name: "Padded provider" },
 		{ providerID: "fixture ", id: "org/model", name: "Trailing provider" },
@@ -129,44 +139,38 @@ test("effort rejects invalid levels and unusable catalog variants before choosin
 		);
 });
 
-test("model details require an unambiguous base price, context window and variant evidence", async () => {
-	const base = { input: 1, output: 0 };
+test("discovery lists only selectable reasoning variants and keeps native settings private", async () => {
 	const entry = {
 		providerID: "local",
 		id: "org/model",
 		name: "Org Model",
-		cost: [{ ...base, input: 3, tier: { type: "context", size: 12000 } }, base],
-		limit: { context: 24000 },
-		variants: [{ id: "thinking" }],
 		settings: { private: "sensitive" },
 	};
-	const read = async (patch: object) =>
-		(await catalog(Response.json({ data: [{ ...entry, ...patch }] })))
-			.models[0];
-	const details = {
-		provider: "local",
-		modelId: "org/model",
-		cost: base,
-		contextWindow: 24000,
-	};
-	expect(await read({})).toEqual({
-		id: "local/org/model",
-		label: "Org Model",
-		details: { ...details, reasoning: true },
-	});
-	expect(await read({ variants: [] })).toMatchObject({
-		details: { ...details, reasoning: false },
-	});
-	for (const patch of [
-		{ cost: [] },
-		{ cost: [entry.cost[0]] },
-		{ cost: [base, base] },
-		{ cost: [{ ...base, input: "1" }] },
-		{ cost: [{ ...base, output: -1 }] },
-		{ limit: { context: "24000" } },
-		{ limit: { context: 0 } },
-		{ variants: null },
-		{ variants: [{ id: 1 }] },
+	const read = (variants: unknown) =>
+		catalog(Response.json({ data: [{ ...entry, variants }] }));
+	const model = { id: "local/org/model", label: "Org Model" };
+	for (const [variants, levels] of [
+		[
+			["low", "custom", "high", "thinking"],
+			["low", "high"],
+		],
+		[["thinking"], ["thinking"]],
+		[["custom"], undefined],
+	] as const) {
+		expect(await read(variants.map((id) => ({ id })))).toEqual({
+			state: "models",
+			models: [
+				{ ...model, ...(levels ? { reasoningLevels: [...levels] } : {}) },
+			],
+		});
+	}
+	for (const variants of [
+		null,
+		"high",
+		[null],
+		[{ id: 1 }],
+		[{ id: " " }],
+		[{ id: "low" }, { id: "low" }],
 	])
-		expect(await read(patch)).not.toHaveProperty("details");
+		await expect(read(variants)).rejects.toThrow(/variant/);
 });

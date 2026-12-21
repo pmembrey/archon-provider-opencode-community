@@ -113,7 +113,7 @@ export function groupOutput(
 	return { members, validate };
 }
 
-// A V6 queue has one consumer. Each active member must receive its own copy.
+// An Archon turn message queue has one consumer. Each active member must receive its own copy.
 export function broadcast(
 	source: SendQueryOptions["turnMessages"],
 	count: number,

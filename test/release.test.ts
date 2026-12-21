@@ -71,13 +71,15 @@ test("local checksum lookup accepts SHA-256 text and binary entries", () => {
 
 test("the local installer rejects a checkout outside the provider compatibility range", () => {
 	const range = manifest.compatibility.archon;
-	assertSupportedArchon("0.19.0", range);
-	assertSupportedArchon("0.19.1", range);
+	for (const version of ["0.20.0", "0.20.1", "0.20.2"])
+		assertSupportedArchon(version, range);
 	for (const version of [
 		"0.17.1",
 		"0.18.0",
-		"0.19.0-beta.1",
-		"0.20.0",
+		"0.19.0",
+		"0.19.1",
+		"0.20.0-beta.1",
+		"0.21.0",
 		"1.0.0",
 	]) {
 		expect(() => assertSupportedArchon(version, range)).toThrow(

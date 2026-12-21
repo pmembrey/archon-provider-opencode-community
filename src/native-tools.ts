@@ -103,7 +103,7 @@ export function openToolBridge(
 					await tool.handler(parsed.data, { providerCallId }),
 				);
 			} catch (error) {
-				// V6 NativeTool handlers throw model-facing messages. Forward only the
+				// Archon NativeTool handlers throw model-facing messages. Forward only the
 				// host handler's RPC error, never parser, socket or native diagnostics.
 				if (error instanceof PluginRemoteError && error.code === -32603)
 					return new Response(error.message, { status: 422 });

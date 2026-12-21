@@ -42,6 +42,22 @@ export interface Fixture {
 	}>;
 }
 
+// Protocol 8 sends scope on the wire. The child already has the fixture env.
+// https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/provider-contract/src/plugin/connect.ts
+export async function installModels(
+	client: Awaited<ReturnType<typeof connectProvider>>,
+	signal: AbortSignal,
+) {
+	const catalog = await client.listModels({
+		scope: "install",
+		env: {},
+		signal,
+	});
+	if (catalog.state !== "models")
+		throw new Error(`Expected install models, got ${catalog.state}`);
+	return catalog.models;
+}
+
 function completion(req: CompletionRequest, delta: object, finish: string) {
 	const id = `chatcmpl-${crypto.randomUUID()}`;
 	const encode = (payload: object, reason: string | null) =>

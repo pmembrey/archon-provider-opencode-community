@@ -4,10 +4,10 @@ Run Archon workflows with OpenCode V2 and the models configured in your OpenCode
 
 ## Requirements
 
-- Archon 0.19.x (provider protocol 6). The last provider release for protocol 4 is [v0.2.2](https://github.com/pmembrey/archon-provider-opencode-community/releases/tag/v0.2.2).
+- Archon 0.20.x (provider protocol 8). For Archon 0.19.x, stay on [v0.5.2](https://github.com/pmembrey/archon-provider-opencode-community/releases/tag/v0.5.2) (protocol 6). The last provider release for protocol 4 is [v0.2.2](https://github.com/pmembrey/archon-provider-opencode-community/releases/tag/v0.2.2).
 - Bun (developed and verified with 1.3.14; `install:local` compiles the provider binary for your host and Archon's installer verifies its checksum and descriptor before writing the install receipt).
 - An OpenCode V2 executable on the Archon host's `PATH`. The plugin is built against the `@opencode/client` 2.3.2 package and supports OpenCode 2.4.3 or newer within the 2.x series. The provider checks the running service version on each turn and on model discovery. Credentials and provider settings come from your OpenCode installation.
-- The installed-workflow test uses an Archon v0.19.0 checkout with its CLI dependencies installed. The V1/V2 parity test uses a separate checkout of the historical bundled adapter and an OpenCode 1.19.6 executable.
+- The installed-workflow test uses an Archon v0.20.2 checkout with its CLI dependencies installed. The V1/V2 parity test uses a separate checkout of the historical bundled adapter and an OpenCode 1.19.6 executable.
 
 The release tests and publication script use `jq`. Publication also uses an authenticated GitHub CLI with `gh api --paginate --slurp` support. The script checks all matching public assets against the local build before uploading any missing file.
 
@@ -29,7 +29,26 @@ bun run install:local /path/to/Archon
 
 `install:local` builds a binary for the current host and installs it into the active Archon home through Archon's own installer. Set `ARCHON_HOME` to install into a separate Archon home. Running the command again updates that installation. A new CLI process picks up the change immediately; a running Archon server must be restarted to load it.
 
-Check and remove:
+### Upgrading from Archon 0.19
+
+Keep the running 0.19 installation paired with provider v0.5.2. To test the new pair before switching, use a separate home and an Archon 0.20 checkout with its CLI dependencies installed.
+
+```sh
+(
+  ARCHON_HOME="$(mktemp -d)" || exit 1
+  export ARCHON_HOME
+  bun run install:local /path/to/Archon-0.20.2 &&
+    bun /path/to/Archon-0.20.2/packages/cli/src/cli.ts plugin list
+)
+```
+
+For an in-place upgrade, stop the old server first. Run `install:local` against the 0.20 checkout with `ARCHON_HOME` set to the intended installation. The local installer can upgrade a protocol 6 receipt for this plugin if no other receipts need repair. It checks the old executable against its recorded checksum unless you have moved it aside. Run `archon plugin list` to diagnose a refused update. Start the 0.20 server after installing the matching plugin. Keep the provider ID and model references in existing workflows.
+
+For a GitHub installation, once the matching release is published, use `archon plugin update pmembrey/archon-provider-opencode-community@v0.6.0` with Archon 0.20.
+
+Archon 0.20 also changes the [workflow CLI](https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/docs-web/src/content/docs/reference/cli.md). Register the project once with `archon project add --path . --name my-project`. Run a committed workflow with `archon workflow run --workflow inspect-change --project my-project`.
+
+### Check or remove the installation
 
 ```sh
 archon plugin list
@@ -77,7 +96,7 @@ Engine messages reach each active member in order at the next model step. They c
 
 Use a tool-capable backend. The provider requests a schema-bearing `archon_submit_result` call and validates the submitted arguments. OpenAI-compatible transports receive a strict function definition. Gemini uses required tool selection. Actual decoding guarantees depend on the backend. Integration tests exercise OpenAI-compatible and Gemini Interactions requests against local endpoints. Unit tests also cover Responses, Messages and Gemini GenerateContent.
 
-A successful result tool call takes precedence. If OpenCode finishes successfully without one, even after a failed call, the provider checks the final assistant step for a complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, failed tool arguments, reasoning, surrounding prose and incomplete output cannot supply an answer.
+A turn that ends at the output-token limit fails structured validation, even if the model submitted a result earlier. On a completed turn, a successful result tool call takes precedence. If OpenCode finishes successfully without one, even after a failed call, the provider checks the final assistant step for a complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, failed tool arguments, reasoning, surrounding prose and incomplete output cannot supply an answer.
 
 Use an object at the root and list every property in `required`, including nested fields. Strict preparation closes objects. Use nullable fields for optional values. Unknown formats, unsupported schema conversions and the optional format bounds such as `formatMinimum` fail before inference.
 
@@ -107,7 +126,7 @@ The provider verifies the effective plugin, skill and MCP inventories before inf
 - Each named agent gets the node's `skills` plus its own declared skills. Use exact native IDs. Missing skills and unexpected inventory entries stop the turn.
 - `allowed_tools` limits the node to named tools. An empty list disables ordinary tools. `denied_tools` and agent `disallowedTools` take priority. Use exact names without globs or argument selectors. Names are matched case-insensitively, with `bash`, `task` and `apply_patch` mapped to `shell`, `subagent` and `patch`. Agent `tools` promotes selected tools out of Code Mode. Operator denials still apply. When OpenCode asks for permission during an unattended turn, the provider rejects the request. The model can continue without that action. Direct tool calls report `refused: true`. Code Mode can return the denial inside the `execute` result.
 - `mcp` names a JSON file relative to the checkout or an absolute path. Supply a server map directly or under a single `mcpServers` key. Use letters, digits, underscores and hyphens for server names. Local servers take `command`, `args` and `env`, or native command arrays and `environment`. Remote HTTP(S) servers take `url` and literal `headers`. Variable substitutions, implicit OAuth, Code Mode and unknown options are refused. All selected servers must connect within five seconds.
-- Archon native tools run in the host through protocol 6 callbacks. A private per-turn Unix socket binds calls to the owning session and checks arguments against the contract. The host handler validates authored JSON Schema inputs. Tool results and intentional handler errors go to the model. Keep secrets out of both.
+- Archon native tools run in the host through protocol 8 callbacks. A private per-turn Unix socket binds calls to the owning session and checks arguments against the contract. The host handler validates authored JSON Schema inputs. Tool results and intentional handler errors go to the model. Keep secrets out of both.
 
 In `OPENCODE_CONFIG_CONTENT`, use literal policy selectors for workflow capabilities: the plugin rejects an inline rule if a native environment or file substitution could turn it into an undeclared grant. Native substitutions for provider credentials and model settings still work.
 
@@ -115,9 +134,11 @@ In `OPENCODE_CONFIG_CONTENT`, use literal policy selectors for workflow capabili
 
 The adapter substitutes safe diagnostics for native backend failures in Archon results and logs. OpenCode can itself include a child session's backend error in the parent model's input. Keep credentials out of upstream error responses, tool output, prompts and stored transcripts.
 
-## Protocol 6 reporting and limits
+## Protocol 8 reporting and limits
 
-Real activity emits throttled heartbeats. The provider translates permission refusals, compaction, stop reasons, qualified model IDs, measured cost and per-request token usage. Compaction totals can combine several requests, so call details may be partial. Discovery includes context, reasoning and price details when OpenCode supplies sufficient information.
+Real activity emits throttled heartbeats. The provider translates permission refusals, compaction, stop reasons, qualified model IDs, measured cost and per-request token usage. Compaction totals can combine several requests, so call details may be partial.
+
+Model discovery uses the installation’s native OpenCode login. Archon receives model IDs, labels and supported reasoning levels. An installation with no available chat models reports `not_connected`. A lookup error reports `failed` with a safe diagnostic. Stored-credential discovery (`user` scope) reports `unsupported`. The provider rejects stored credentials on install-scope lookups and workflow turns.
 
 Background work is `unobserved`. A pending native job may end when its service closes. There is no reliable native turn count. Workflow plugins, hooks, credential binding or rotation, environment injection, spending limits, fallback models, setting-source overrides, sandboxing and container execution are unsupported. The provider uses native OpenCode authentication and reports credential status as `not_checked`.
 
@@ -141,12 +162,12 @@ The integration tests start a compiled plugin and real OpenCode processes agains
 
 `secret-scan` suppresses trufflehog's raw report by default because verified findings can contain live credentials; set `SECRET_SCAN_VERBOSE=1` when you need the full local output.
 
-For the full suite, check out [Archon v0.19.0](https://github.com/coleam00/Archon/tree/f94d0e8e400abdd44dd9cbfdc1fe65e7faf582fc) as the host and `fdc50f6b22095cf4234b51474e55661910cfc1e4` in a second directory for parity. Use the OpenCode 1.19.6 binary for the bundled adapter and select either 2.4.3 or 2.5.1 for the plugin. [Archon baseline](https://github.com/coleam00/Archon/tree/fdc50f6b22095cf4234b51474e55661910cfc1e4) · [OpenCode releases](https://github.com/anomalyco/opencode/releases)
+For the full suite, check out [Archon v0.20.2](https://github.com/coleam00/Archon/tree/ab9e3062a45bc5dc77533fbad55538b1cc0ed251) as the host and `fdc50f6b22095cf4234b51474e55661910cfc1e4` in a second directory for parity. Use the OpenCode 1.19.6 binary for the bundled adapter and select either 2.4.3 or 2.5.1 for the plugin. [Archon baseline](https://github.com/coleam00/Archon/tree/fdc50f6b22095cf4234b51474e55661910cfc1e4) · [OpenCode releases](https://github.com/anomalyco/opencode/releases)
 
 ```sh
-bun install --cwd /path/to/Archon-0.19.0 --frozen-lockfile --filter @archon/cli --ignore-scripts
+bun install --cwd /path/to/Archon-0.20.2 --frozen-lockfile --filter @archon/cli --ignore-scripts
 bun install --cwd /path/to/Archon-parity-baseline --frozen-lockfile --filter @archon/cli --ignore-scripts
-ARCHON_HOST_ROOT=/path/to/Archon-0.19.0 \
+ARCHON_HOST_ROOT=/path/to/Archon-0.20.2 \
 ARCHON_BASELINE_ROOT=/path/to/Archon-parity-baseline \
 OPENCODE_V1_BIN=/path/to/1.19.6/opencode \
 OPENCODE_V2_BIN=/path/to/2.5.1/opencode \
@@ -159,7 +180,7 @@ The differential compares against Archon's bundled V1 adapter across a tool turn
 
 On pushes to `main` and pull requests, CI runs the full integration suite with OpenCode 2.4.3 and 2.5.1 on both macOS arm64 and Linux x86_64. Each job verifies the release archive checksums and CLI versions, installs the compiled provider through Archon, and compares it with the bundled V1 adapter. CI also runs typecheck, lint and unit tests on Bun 1.3.14, and scans the full git history with checksum-pinned gitleaks and trufflehog (verified findings). [CI workflow](.github/workflows/ci.yml)
 
-The vendored provider contract comes directly from the pinned Archon v0.19.0 host tree; regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
+The vendored provider contract comes directly from the pinned Archon v0.20.2 host tree. Regenerate it with `scripts/vendor-contract.sh /path/to/Archon`. Its upstream MIT notice accompanies the archive in [vendor/ARCHON-LICENSE](vendor/ARCHON-LICENSE).
 
 ## License
 

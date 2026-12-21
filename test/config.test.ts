@@ -76,7 +76,7 @@ test("per-turn configuration preserves native settings, installs the scope polic
 	await expect(access(plugin.package)).rejects.toThrow();
 });
 
-test("only request-level instructions select the protocol 6 system prompt", async () => {
+test("only request-level instructions select the Archon system prompt", async () => {
 	const options = {
 		nodeConfig: { nodeId: "review", systemPrompt: "obsolete" },
 	};
