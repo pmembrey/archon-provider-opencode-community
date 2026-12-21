@@ -44,7 +44,7 @@ Keep the running 0.19 installation paired with provider v0.5.2. To test the new 
 
 For an in-place upgrade, stop the old server first. Run `install:local` against the 0.20 checkout with `ARCHON_HOME` set to the intended installation. The local installer can upgrade a protocol 6 receipt for this plugin if no other receipts need repair. It checks the old executable against its recorded checksum unless you have moved it aside. Run `archon plugin list` to diagnose a refused update. Start the 0.20 server after installing the matching plugin. Keep the provider ID and model references in existing workflows.
 
-For a GitHub installation, once the matching release is published, use `archon plugin update pmembrey/archon-provider-opencode-community@v0.6.0` with Archon 0.20.
+For a GitHub installation on Archon 0.20, use `archon plugin update pmembrey/archon-provider-opencode-community@v0.6.1`.
 
 Archon 0.20 also changes the [workflow CLI](https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/docs-web/src/content/docs/reference/cli.md). Register the project once with `archon project add --path . --name my-project`. Run a committed workflow with `archon workflow run --workflow inspect-change --project my-project`.
 
