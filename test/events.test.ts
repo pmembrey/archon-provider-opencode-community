@@ -306,7 +306,13 @@ test("a failed archon_submit_result leaves the final fenced answer eligible for 
 });
 
 test("only the last assistant step can supply a complete JSON result", () => {
-	for (const body of [' {"answer":42} ', '```json\n{"answer":42}\n```']) {
+	for (const body of [
+		' {"answer":42} ',
+		'```json\n{"answer":42}\n```',
+		'Here is {"answer":42}',
+		'Review complete.\n{"answer":42}',
+		'All checks passed.\n```json\n{"answer":42}\n```',
+	]) {
 		const turn = begin(answerSchema);
 		turn.accept(text("Checking first."));
 		turn.accept(inputStart("read", "read"));
@@ -365,7 +371,14 @@ test("text recovery rejects stale, ambiguous, incomplete and schema-invalid answ
 		"oops",
 		'{"answer":"42"}',
 		'{"answer":42,"other":1}',
-		'Here is {"answer":42}',
+		'Review complete.\n{"answer":"42"}',
+		'Review complete.\n{"wrapper":{"answer":42}',
+		'Review complete.\n```js\n{"answer":42}\n```',
+		'Review complete.\n```json\n{"answer":42}',
+		'null\n{"answer":42}',
+		'1e5\n{"answer":42}',
+		'Here is my answer.\n42\n{"answer":42}',
+		'"example"\n{"answer":42}',
 		'Here is {"answer":42} with trailing text',
 		'Example {"answer":1}\n{"answer":42}',
 		'{"answer":1}\n```json\n{"answer":42}\n```',
