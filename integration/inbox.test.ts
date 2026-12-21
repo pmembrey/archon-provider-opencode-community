@@ -525,6 +525,52 @@ test("a background shell job's report does not end the turn", async () => {
 	);
 }, 60_000);
 
+// https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts
+// The shell tool tells the model to end its response if it has no other work.
+test("a structured turn resumes after a status note on shell timeout", async () => {
+	let requests = 0;
+	await withFixture(
+		(req: CompletionRequest) => {
+			requests++;
+			if (requests === 1)
+				return callTool(
+					req,
+					"shell",
+					{ command: "sleep 2; echo calculation=$((40+2))", timeout: 100 },
+					"slow",
+				);
+			if (requests === 2) {
+				expect(JSON.stringify(req.messages.at(-1))).toContain(
+					"moved to the background",
+				);
+				return answer(req, "The command is still running.");
+			}
+			if (requests === 3) {
+				expect(JSON.stringify(req.messages.at(-1))).toContain("calculation=42");
+				expect(req.tool_choice).toBe("required");
+				return answer(req, 'It finished.\n{"value":"42"}');
+			}
+			throw Error("Unexpected model request");
+		},
+		async (f) => {
+			const { client } = await f.connect();
+			const chunks = await Array.fromAsync(
+				client.sendQuery("Run a slow calculation", f.cwd, undefined, {
+					model: "fixture/org/model",
+					outputFormat: { type: "json_schema", schema },
+				}),
+			);
+			expect(chunks.at(-2)).toMatchObject({
+				type: "result",
+				structuredOutput: { value: "42" },
+				tokens: { total: 30 },
+			});
+			expect(chunks.filter((c) => c.type === "tool_call")).toHaveLength(1);
+			expect(requests).toBe(3);
+		},
+	);
+}, 30_000);
+
 // A foreground command that exceeds its timeout is moved to the background and
 // reports its result later. The requested input did not ask for the background,
 // so the running status from the successful call has to attribute it.

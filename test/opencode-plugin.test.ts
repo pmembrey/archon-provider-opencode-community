@@ -215,6 +215,7 @@ test("a driver that bypasses hooks or disables function calls cannot complete th
 				},
 			},
 			tool: {
+				hook: () => {},
 				transform: (
 					register: (editor: {
 						add: (tool: { execute: typeof run }) => void;
@@ -324,11 +325,12 @@ test("structured turn state is isolated per session", async () => {
 			context?: (event: ContextEvent) => void;
 			http?: (event: HttpEvent) => Promise<void>;
 			retry?: (event: RetryEvent) => void;
-			idle?: (event: { sessionID: string }) => void;
+			idle?: (event: { sessionID: string }) => void | Promise<void>;
+			after?: (event: unknown) => void;
 		} = {};
 		type LifecycleEvent = {
 			type: string;
-			data: { sessionID: string; inboxID?: string };
+			data: { sessionID: string; inboxID?: string; item?: unknown };
 		};
 		const eventQueue: LifecycleEvent[] = [];
 		const eventWaiters: ((value: IteratorResult<LifecycleEvent>) => void)[] =
@@ -363,10 +365,13 @@ test("structured turn state is isolated per session", async () => {
 					if (kind === "retry")
 						handlers.retry = handler as (event: RetryEvent) => void;
 					if (kind === "experimental.idle")
-						handlers.idle = handler as (event: { sessionID: string }) => void;
+						handlers.idle = handler as typeof handlers.idle;
 				},
 			},
 			tool: {
+				hook: (kind: string, handler: (event: unknown) => void) => {
+					if (kind === "execute.after") handlers.after = handler;
+				},
 				transform: (
 					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
 				) =>
@@ -413,6 +418,99 @@ test("structured turn state is isolated per session", async () => {
 			await handlers.http!(event);
 			return JSON.parse(await event.request.text());
 		};
+
+		// The real shell tool and notification use the same shellID, even when
+		// the report races the successful call. See integration/inbox.test.ts and
+		// https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/shell/result.ts
+		const shell = (
+			sessionID: string,
+			shellID: unknown,
+			background: unknown = false,
+		) =>
+			handlers.after!({
+				sessionID,
+				tool: "shell",
+				status: "completed",
+				input: { background },
+				result: { metadata: { status: "running", shellID } },
+			});
+		const report = (sessionID: string, shellID: string, source = "shell") =>
+			emitEvent({
+				type: "session.inbox.enqueued",
+				data: {
+					sessionID,
+					inboxID: shellID,
+					item: {
+						type: "synthetic",
+						payload: { metadata: { source, shellID } },
+					},
+				},
+			});
+		const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+		for (const sessionID of ["slow", "fast", "server", "submitted"]) {
+			prompt(sessionID, "first");
+			enterContext(sessionID, ["first"]);
+			await send(sessionID);
+		}
+		shell("server", "background", true);
+		shell("server", "malformed", "false");
+		shell("server", 1);
+		expect(handlers.idle!({ sessionID: "server" })).toBeUndefined();
+		expect(enterContext("server").tools).not.toHaveProperty(name);
+		shell("submitted", "job");
+		await run!({ count: 1 }, { sessionID: "submitted" });
+		expect(handlers.idle!({ sessionID: "submitted" })).toBeUndefined();
+		expect(enterContext("submitted").tools).not.toHaveProperty(name);
+
+		shell("slow", "one");
+		shell("slow", "two");
+		prompt("slow", "steer", { archonTurn: "once", archonSteer: "true" });
+		enterContext("slow", ["steer"]);
+		await send("slow");
+		let resumed = false;
+		const waiting = Promise.resolve(handlers.idle!({ sessionID: "slow" })).then(
+			() => {
+				resumed = true;
+			},
+		);
+		report("fast", "one");
+		report("slow", "foreign");
+		report("slow", "two", "codemode");
+		await flush();
+		expect(resumed).toBe(false);
+
+		// Enqueue before the success hook, then deliver before the next idle.
+		shell("fast", "one");
+		await handlers.idle!({ sessionID: "fast" });
+		emitEvent({
+			type: "session.inbox.delivered",
+			data: { sessionID: "fast", inboxID: "one" },
+		});
+		await flush();
+		expect(enterContext("fast").tools).toHaveProperty(name);
+		await send("fast");
+		expect(handlers.idle!({ sessionID: "fast" })).toBeUndefined();
+		expect(enterContext("fast").tools).not.toHaveProperty(name);
+
+		report("slow", "one");
+		await waiting;
+		emitEvent({
+			type: "session.inbox.delivered",
+			data: { sessionID: "slow", inboxID: "one" },
+		});
+		await flush();
+		expect(enterContext("slow").tools).toHaveProperty(name);
+		await send("slow");
+		const second = handlers.idle!({ sessionID: "slow" });
+		expect(second).toBeInstanceOf(Promise);
+		emitEvent({
+			type: "session.execution.interrupted",
+			data: { sessionID: "slow" },
+		});
+		await second;
+		report("slow", "two");
+		await flush();
+		expect(enterContext("slow").tools).not.toHaveProperty(name);
 
 		// Both tested CLIs fail the execution if the idle hook throws.
 		prompt("unchecked", "m");
@@ -672,6 +770,7 @@ test("a compressed primary request is rewritten in its original encoding", async
 				},
 			},
 			tool: {
+				hook: () => {},
 				transform: (
 					register: (editor: { add: (tool: { execute: Run }) => void }) => void,
 				) =>

@@ -501,10 +501,24 @@ type Block = Extract<
 	{ type: "agent_message_chunk" | "agent_thought_chunk" }
 >;
 
-// Accept only the whole answer. Extracting a substring could select an example
-// from prose or hide a second, conflicting answer.
+// Allow a plain-language introduction, then parse the entire remainder once.
+// Never scan past an example, a broken wrapper or an earlier code block.
 function parseFinalAnswer(blocks: string[]): Tool["input"] {
-	const text = blocks.join("").trim();
+	const answer = blocks.join("").trim();
+	const start = answer.search(/[{}[\]`"]/);
+	if (start < 0) return;
+	if (start > 0) {
+		const prefix = answer.slice(0, start).trim();
+		// A standalone JSON scalar is another answer, even after prose.
+		if (
+			!/\p{L}/u.test(prefix) ||
+			/^[ \t]*(?:null|true|false|-?\d+(?:\.\d+)?(?:[Ee][+-]?\d+)?)[ \t]*$/m.test(
+				prefix,
+			)
+		)
+			return;
+	}
+	const text = answer.slice(start);
 	const fence = /^```(?:json)?([\s\S]*)```$/i.exec(text);
 	try {
 		const value = JSON.parse(fence?.[1] ?? text);

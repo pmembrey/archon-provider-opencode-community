@@ -43,7 +43,12 @@ async function structuredTurn(useTool: boolean) {
 					}
 				: {
 						type: "model_output",
-						content: [{ type: "text", text: useTool ? "done" : '{"count":3}' }],
+						content: [
+							{
+								type: "text",
+								text: useTool ? "done" : 'I finished counting.\n{"count":3}',
+							},
+						],
 					};
 			const events = [
 				{ event_type: "step.start", index: 0, step },

@@ -37,6 +37,9 @@ type TurnState = {
 	submission?: "reserved" | "accepted";
 	correcting?: boolean;
 	transport: "pending" | "enforced" | "unsupported";
+	shells: Set<string>;
+	reports: Map<string, string>;
+	wake?: () => void;
 };
 
 type QueuedPrompt = {
@@ -325,6 +328,10 @@ export default {
 		// session. A prompt that is queued behind a running turn is applied only
 		// when its message appears in a request context.
 		const turns = new Map<string, TurnState>();
+		const retire = (sessionID: string) => {
+			turns.get(sessionID)?.wake?.();
+			turns.delete(sessionID);
+		};
 		const queued = new Map<string, QueuedPrompt[]>();
 		const allowed = settings.allowed && new Set(settings.allowed);
 		const disabled = new Set(settings.disabled ?? settings.agent?.disabled);
@@ -421,6 +428,26 @@ export default {
 		});
 		const schema = settings.schema;
 		if (schema) {
+			// A direct foreground timeout returns a successful, still-running shell.
+			// Explicit background jobs (e.g. servers) need never finish this turn.
+			// https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/tool/plugin/shell.ts
+			await ctx.tool.hook("execute.after", (event) => {
+				if (
+					event.tool !== "shell" ||
+					event.status !== "completed" ||
+					!record(event.input) ||
+					(event.input.background !== undefined &&
+						event.input.background !== false)
+				)
+					return;
+				const metadata = event.result.metadata;
+				if (
+					metadata?.status === "running" &&
+					typeof metadata.shellID === "string" &&
+					metadata.shellID
+				)
+					turns.get(event.sessionID)?.shells.add(metadata.shellID);
+			});
 			await ctx.tool.transform((editor) =>
 				editor.add({
 					name: settings.tool,
@@ -504,12 +531,14 @@ export default {
 						// Keep a submitted result final: Archon already holds that answer,
 						// so reopening the tool would let a second one replace it.
 						const previous = turns.get(event.sessionID);
-						turns.set(event.sessionID, {
-							submission: previous?.submission,
-							correcting: previous?.correcting,
-							transport: "pending",
-						});
-					} else turns.delete(event.sessionID);
+						if (previous) previous.transport = "pending";
+						else
+							turns.set(event.sessionID, {
+								shells: new Set(),
+								reports: new Map(),
+								transport: "pending",
+							});
+					} else retire(event.sessionID);
 				}
 			}
 			const state = turns.get(event.sessionID);
@@ -575,11 +604,30 @@ export default {
 				});
 			}
 		});
+		let eventsClosed = false;
 		await ctx.session.hook("experimental.idle", (event) => {
+			const state = turns.get(event.sessionID);
+			// The runner checks its inbox again after this hook. Keep the same
+			// structured turn alive until a promoted command's notice is enqueued.
+			// A settling job can already be absent from event.background.
+			// https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/runner/llm.ts#L204-L213
+			if (
+				schema &&
+				state?.shells.size &&
+				!state.submission &&
+				!state.correcting &&
+				state.transport === "enforced" &&
+				!eventsClosed
+			) {
+				for (const id of state.reports.values())
+					if (state.shells.has(id)) return;
+				return new Promise<void>((resolve) => {
+					state.wake = resolve;
+				});
+			}
 			// The final model step has finished. A later synthetic or operator
 			// request in this session must not inherit the submitted turn.
-			const state = turns.get(event.sessionID);
-			turns.delete(event.sessionID);
+			retire(event.sessionID);
 			queued.delete(event.sessionID);
 			// Text recovery has no result-tool execute hook to check the transport.
 			// On 2.4.3 and 2.5.1 an idle hook error fails execution before success.
@@ -605,9 +653,32 @@ export default {
 						case "session.execution.succeeded":
 						case "session.execution.failed":
 						case "session.execution.interrupted":
-							turns.delete(event.data.sessionID);
+							retire(event.data.sessionID);
 							break;
+						case "session.inbox.enqueued": {
+							const { sessionID, inboxID, item } = event.data;
+							const state = turns.get(sessionID);
+							if (!schema || !state || item.type !== "synthetic") break;
+							const meta = item.payload.metadata;
+							if (meta?.source !== "shell" || typeof meta.shellID !== "string")
+								break;
+							// A fast command can report before execute.after returns.
+							state.reports.set(inboxID, meta.shellID);
+							if (state.shells.has(meta.shellID)) {
+								state.wake?.();
+								state.wake = undefined;
+							}
+							break;
+						}
+						case "session.inbox.delivered":
 						case "session.inbox.cancelled": {
+							const state = turns.get(event.data.sessionID);
+							const id = state?.reports.get(event.data.inboxID);
+							if (state && id) {
+								state.reports.delete(event.data.inboxID);
+								state.shells.delete(id);
+							}
+							if (event.type === "session.inbox.delivered") break;
 							const pending = queued.get(event.data.sessionID);
 							if (!pending) break;
 							const remaining = pending.filter(
@@ -618,13 +689,17 @@ export default {
 							break;
 						}
 						case "session.deleted":
-							turns.delete(event.data.sessionID);
+							retire(event.data.sessionID);
 							queued.delete(event.data.sessionID);
 							break;
 					}
 				}
 			} catch {
 				// Plugin teardown or a closed event stream.
+			} finally {
+				eventsClosed = true;
+				for (const [sessionID, state] of turns)
+					if (state.wake) retire(sessionID);
 			}
 		})();
 		if (schema) {

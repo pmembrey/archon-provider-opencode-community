@@ -44,7 +44,7 @@ Keep the running 0.19 installation paired with provider v0.5.2. To test the new 
 
 For an in-place upgrade, stop the old server first. Run `install:local` against the 0.20 checkout with `ARCHON_HOME` set to the intended installation. The local installer can upgrade a protocol 6 receipt for this plugin if no other receipts need repair. It checks the old executable against its recorded checksum unless you have moved it aside. Run `archon plugin list` to diagnose a refused update. Start the 0.20 server after installing the matching plugin. Keep the provider ID and model references in existing workflows.
 
-For a GitHub installation, once the matching release is published, use `archon plugin update pmembrey/archon-provider-opencode-community@v0.6.0` with Archon 0.20.
+For a GitHub installation on Archon 0.20, use `archon plugin update pmembrey/archon-provider-opencode-community@v0.6.1`.
 
 Archon 0.20 also changes the [workflow CLI](https://github.com/coleam00/Archon/blob/ab9e3062a45bc5dc77533fbad55538b1cc0ed251/packages/docs-web/src/content/docs/reference/cli.md). Register the project once with `archon project add --path . --name my-project`. Run a committed workflow with `archon workflow run --workflow inspect-change --project my-project`.
 
@@ -96,7 +96,9 @@ Engine messages reach each active member in order at the next model step. They c
 
 Use a tool-capable backend. The provider requests a schema-bearing `archon_submit_result` call and validates the submitted arguments. OpenAI-compatible transports receive a strict function definition. Gemini uses required tool selection. Actual decoding guarantees depend on the backend. Integration tests exercise OpenAI-compatible and Gemini Interactions requests against local endpoints. Unit tests also cover Responses, Messages and Gemini GenerateContent.
 
-A turn that ends at the output-token limit fails structured validation, even if the model submitted a result earlier. On a completed turn, a successful result tool call takes precedence. If OpenCode finishes successfully without one, even after a failed call, the provider checks the final assistant step for a complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. The same schema validator runs locally without another model request. Earlier steps, failed tool arguments, reasoning, surrounding prose and incomplete output cannot supply an answer.
+When OpenCode moves a foreground `shell` command to the background after a timeout, the model may end its response with a status update. If the structured turn still needs an answer, the plugin waits for that command's completion notice and lets OpenCode resume the same turn. It does not poll or rerun the command. Explicit `background: true` jobs and Code Mode scripts do not trigger this wait. Archon's cancellation and idle timeout still apply.
+
+A turn that ends at the output-token limit fails structured validation, even if the model submitted a result earlier. On a completed turn, a successful result tool call takes precedence. If OpenCode finishes successfully without one, even after a failed call, the provider checks the final assistant step for a complete JSON object. The answer can be plain JSON or a single Markdown code block with a `json` label or no label. A plain introductory sentence may precede the object or fence. Earlier JSON examples, broken wrappers, trailing prose and incomplete output are rejected. The same schema validator runs locally without another model request. Earlier steps, failed tool arguments and reasoning cannot supply an answer.
 
 Use an object at the root and list every property in `required`, including nested fields. Strict preparation closes objects. Use nullable fields for optional values. Unknown formats, unsupported schema conversions and the optional format bounds such as `formatMinimum` fail before inference.
 
